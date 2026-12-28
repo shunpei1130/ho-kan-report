@@ -17,12 +17,12 @@ import {
   type PatientInput,
   type Attachment,
 } from "@shared/schema";
-import { Fail, requireIt, uid } from "./storage";
+import { cloud, Fail, requireIt, uid } from "./storage";
 import { parsePages } from "./language";
 
 const ocr = join(process.cwd(), ".private/ocr");
-mkdirSync(ocr, { recursive: true, mode: 0o700 });
-if (!existsSync(join(ocr, "jpn.traineddata"))) {
+if (!cloud) mkdirSync(ocr, { recursive: true, mode: 0o700 });
+if (!cloud && !existsSync(join(ocr, "jpn.traineddata"))) {
   const data = gunzipSync(
     readFileSync(
       join(process.cwd(), "node_modules/@tesseract.js-data/jpn/4.0.0_best_int/jpn.traineddata.gz"),
@@ -41,6 +41,7 @@ async function task<T = any>(msg: any): Promise<T> {
     });
   workers++;
   try {
+    if (cloud) return (await (await import("./documents")).processDocument(msg)) as T;
     return await new Promise((resolve, reject) => {
       const p = spawn("python", ["server/papers.py"], {
         env: {
@@ -84,6 +85,8 @@ async function task<T = any>(msg: any): Promise<T> {
 export type Binary = { meta: Original; body: Buffer };
 const validatedFiles = (data: unknown) => {
   const files = z.array(fileInput).max(8).parse(data);
+  if (cloud)
+    requireIt(files.reduce((n, f) => n + f.data.length, 0) <= 4194304, "ファイルは合計3MBまでです。");
   requireIt(files.reduce((n, f) => n + f.data.length, 0) <= 9.1e6, "ファイルは合計6.5MBまでです。");
   for (const f of files)
     requireIt(f.data.length >= 20 && /^[A-Za-z0-9+/]+=*$/.test(f.data), "ファイルの形式が正しくありません。");

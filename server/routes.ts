@@ -16,6 +16,7 @@ import {
 } from "@shared/schema";
 import {
   store,
+  cloud,
   securePassword,
   verifyPassword,
   lookup,
@@ -43,7 +44,7 @@ const passwordSchema = z.string().min(8).max(128);
 const idSchema = z.string().min(1).max(90);
 const visits = new Map<string, { expiry: number; n: number }>();
 function visitor(req: Request) {
-  const proxy = req.get("x-visitor-id")?.trim();
+  const proxy = !cloud && req.get("x-visitor-id")?.trim();
   if (proxy) return lookup("visitor:" + proxy);
   const local = req.get("x-shiori-tab") || "";
   requireIt(/^[\da-f]{40}$/.test(local), "ブラウザを再読み込みしてください。", 401);
@@ -51,6 +52,7 @@ function visitor(req: Request) {
 }
 function limited(k: string, n: number, window = 60000) {
   const t = Date.now();
+  if (cloud && visits.size > 500) for (const [key, v] of visits) if (v.expiry < t) visits.delete(key);
   const prev = visits.get(k);
   if (!prev || prev.expiry < t) visits.set(k, { n: 1, expiry: t + window });
   else requireIt(++prev.n <= n, "操作が続いています。少し時間をおいてからお試しください。", 429);
@@ -292,7 +294,14 @@ async function buildFile(a: Account, input: any): Promise<Bundle> {
     recordAccess(a, "依頼書PDFを出力");
     return {
       bytes: Buffer.from(pdf.data, "base64"),
-      name: "shiori-" + (l.style === "FAX送付状" ? "fax" : "letter") + "-" + l.date + "-" + l.id.slice(0, 8) + ".pdf",
+      name:
+        "shiori-" +
+        (l.style === "FAX送付状" ? "fax" : "letter") +
+        "-" +
+        l.date +
+        "-" +
+        l.id.slice(0, 8) +
+        ".pdf",
       mime: "application/pdf",
     };
   }
@@ -401,7 +410,7 @@ function deliverTicket(req: Request, res: Response) {
   });
   res.end(t.bytes);
 }
-export async function registerRoutes(_server: Server, app: Express) {
+export async function registerRoutes(_server: Server | null, app: Express) {
   app.use("/api", (req, res, next) => {
     res.set({
       "Cache-Control": "private, no-store, max-age=0",
@@ -410,7 +419,7 @@ export async function registerRoutes(_server: Server, app: Express) {
       Vary: "Origin, X-Visitor-Id, X-Shiori-Tab",
     });
     // Legacy embeds have an opaque origin. Origin never establishes identity.
-    if (req.get("origin") === "null")
+    if (!cloud && req.get("origin") === "null")
       res.set({
         "Access-Control-Allow-Origin": "null",
         "Access-Control-Allow-Headers": "Content-Type, X-Shiori-Tab, X-Shiori-Proof, X-Shiori-App",
@@ -424,7 +433,7 @@ export async function registerRoutes(_server: Server, app: Express) {
       requireIt(req.get("x-shiori-app") === "desk", "アプリ内から操作してください。", 403);
     next();
   });
-  app.get("/api/file/:key", deliverTicket);
+  if (!cloud) app.get("/api/file/:key", deliverTicket);
   app.post("/api/bootstrap", (req, res) => {
     res.json(publicSession(visitor(req)));
   });
@@ -506,6 +515,15 @@ export async function registerRoutes(_server: Server, app: Express) {
     const sid = visitor(req),
       proof = req.get("x-shiori-proof")!;
     requireIt(current(req).role === a.role, "権限が変更されました。もう一度お試しください。", 403);
+    if (cloud) {
+      requireIt(
+        /^shiori-[a-z0-9-]+\.(?:pdf|csv|json|jpg|png|webp)$/.test(f.name),
+        "出力名を確認してください。",
+      );
+      res.set({ "Content-Type": f.mime, "Content-Disposition": 'attachment; filename="' + f.name + '"' });
+      res.end(f.bytes);
+      return;
+    }
     const key = uid() + uid();
     tickets.set(key, { ...f, visitor: sid, user: a.id, role: a.role, proof, expires: Date.now() + 90000 });
     res.json({ path: "/api/file/" + key, filename: f.name });
@@ -513,6 +531,7 @@ export async function registerRoutes(_server: Server, app: Express) {
   app.use("/api", (_req, res) => {
     res.status(404).json({ message: "この操作は見つかりません。" });
   });
+  if (cloud) return;
   setInterval(() => {
     const now = Date.now();
     for (const [k, t] of tickets) if (t.expires < now) tickets.delete(k);

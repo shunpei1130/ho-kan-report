@@ -5,6 +5,7 @@ const env = process.env;
 // Sending is opt-in at both deployment and practice levels. Development and
 // the demo practice always have a visible local-only delivery path.
 export const mailReady = !!(
+  env.VERCEL !== "1" &&
   env.SHIORI_ENABLE_MAIL === "1" &&
   env.SHIORI_SMTP_HOST &&
   env.SHIORI_SMTP_USER &&

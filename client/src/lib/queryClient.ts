@@ -5,6 +5,7 @@ declare global {
   }
 }
 function base() {
+  if (import.meta.env.VITE_CLOUD === "1") return "";
   const value = window.__API_BASE__ || "";
   if (!value || value.startsWith("__")) {
     if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return "";
@@ -64,13 +65,28 @@ export async function apiRequest(
     const r = await answer.json().catch(() => ({}));
     throw Error(r.message || "サーバーから応答がありません。しばらくしてから再度お試しください。");
   }
-  if (!answer.headers.get("content-type")?.includes("application/json"))
+  if (url !== "/api/ticket" && !answer.headers.get("content-type")?.includes("application/json"))
     throw Error("アプリの接続先を確認できません。プレビューを再読み込みしてください。");
   return answer;
 }
 export const rpc = async (path: string, data: unknown = {}): Promise<any> =>
   (await apiRequest("POST", "/api" + path, data)).json();
 export async function ticketDownload(type: string, id?: string, extra?: any) {
+  if (import.meta.env.VITE_CLOUD === "1") {
+    const response = await apiRequest("POST", "/api/ticket", { type, id, ...extra });
+    const filename = response.headers
+      .get("Content-Disposition")
+      ?.match(/filename="(shiori-[a-z0-9-]+\.[a-z]+)"/)?.[1];
+    if (!filename) throw Error("ファイルを用意できませんでした。");
+    const a = document.createElement("a");
+    a.download = filename;
+    a.href = URL.createObjectURL(await response.blob());
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    return;
+  }
   const r = await rpc("/ticket", { type, id, ...extra });
   const a = document.createElement("a");
   if (!/^\/api\/file\/[a-f0-9]+$/.test(r.path)) throw Error("ファイルを用意できませんでした。");

@@ -1,0 +1,13 @@
+{
+  "framework": null,
+  "buildCommand": "VITE_CLOUD=1 npm run build",
+  "outputDirectory": "dist/public",
+  "rewrites": [{ "source": "/api/:route*", "destination": "/api/index?shioriRoute=:route*" }],
+  "functions": {
+    "api/*.js": {
+      "maxDuration": 180,
+      "includeFiles": "{dist/cloud.cjs,node_modules/better-sqlite3/build/Release/better_sqlite3.node,node_modules/@expo-google-fonts/zen-kaku-gothic-new/400Regular/*.ttf,node_modules/@tesseract.js-data/jpn/4.0.0_best_int/*.gz,node_modules/tesseract.js/src/**,node_modules/tesseract.js-core/**,node_modules/pdfkit/js/data/**,node_modules/@img/**}"
+    }
+  },
+  "crons": [{ "path": "/api/cron", "schedule": "0 14 * * *" }]
+}

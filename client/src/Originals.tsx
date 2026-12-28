@@ -1,3 +1,4 @@
+const uploadMB = import.meta.env.VITE_CLOUD === "1" ? 3 : 6.5;
 import { useEffect, useRef, useState } from "react";
 import {
   Camera,
@@ -27,7 +28,8 @@ const read = (f: File) =>
   new Promise<Attachment>((resolve, reject) => {
     const ok = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
     if (!ok.includes(f.type)) return reject(Error("JPEG、PNG、WebPまたはPDFを選択してください。"));
-    if (f.size > 6.5 * 1024 * 1024) return reject(Error("ファイルは合計6.5MB以下にしてください。"));
+    if (f.size > uploadMB * 1024 * 1024)
+      return reject(Error(`ファイルは合計${uploadMB}MB以下にしてください。`));
     const fr = new FileReader();
     fr.onerror = () => reject(Error("ファイルを開けませんでした。"));
     fr.onload = () => resolve({ name: f.name.slice(-96), data: (fr.result as string).split(",")[1] });
@@ -53,9 +55,9 @@ export function Picker({
       if (files.length + all.length > 8) throw Error("一度に選べるのは8ファイルまでです。");
       if (
         files.reduce((s, f) => s + f.data.length * 0.75, 0) + all.reduce((s, f) => s + f.size, 0) >
-        6.5 * 1024 * 1024
+        uploadMB * 1024 * 1024
       )
-        throw Error("一度に選べる容量は合計6.5MBまでです。分けて追加してください。");
+        throw Error(`一度に選べる容量は合計${uploadMB}MBまでです。分けて追加してください。`);
       change([...files, ...(await Promise.all(all.map(read)))]);
     });
   };
@@ -110,7 +112,7 @@ export function Picker({
             <Camera size={16} />
             撮影する
           </button>
-          <small>JPEG・PNG・WebP・PDF / 8件、合計6.5MBまで</small>
+          <small>JPEG・PNG・WebP・PDF / 8件、合計{uploadMB}MBまで</small>
         </div>
       </div>
       {files.map((f, i) => (
