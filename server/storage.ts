@@ -522,6 +522,35 @@ export const store = {
     sql.exec("VACUUM");
     sql.exec("UPDATE stations SET version = version WHERE id = (SELECT id FROM stations LIMIT 1)");
   },
+  // Rewrites what earlier versions stored: they encrypted every record on its own and kept the
+  // originals among the records. Does nothing once all of it has been rewritten.
+  renew() {
+    const { sql } = connection();
+    const old = (column: string) => `substr(${column}, 1, ${mark.length}) <> x'${mark.toString("hex")}'`;
+    for (const [table, column, name] of [
+      ["stations", "data", "'s/' || id"],
+      ["users", "profile", "'u/' || id"],
+      ["organizations", "data", "'o/' || id"],
+      ["audit", "data", "'a/' || station"],
+      ["consents", "data", "'g/' || station"],
+      ["notices", "data", "'n/' || id"],
+      ["helpdesk", "payload", "'c/' || id"],
+    ]) {
+      const save = sql.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`);
+      const rows = sql
+        .prepare(`SELECT rowid AS at, ${name} AS name, ${column} AS kept FROM ${table} WHERE ${old(column)}`)
+        .all() as { at: number; name: string; kept: Buffer }[];
+      for (const { at, name, kept } of rows) save.run(cover(name, uncover(name, kept)), at);
+    }
+    const files = sql
+      .prepare(`SELECT id, station, bytes FROM originals WHERE length(bytes) >= 12 AND ${old("bytes")}`)
+      .all() as { id: string; station: string; bytes: Buffer }[];
+    for (const { id, station, bytes } of files) {
+      const body = uncover("f/" + station + "/" + id, bytes);
+      this.removeFile(station, id);
+      this.putFile(station, id, body);
+    }
+  },
   // ---- Audit and consent ----
   log(station: string, who: Pick<Actor, "id" | "name">, action: string, target: string, detail: string) {
     const item: AuditItem = { at: stamp(), user: who.id, name: who.name, action, target, detail };
