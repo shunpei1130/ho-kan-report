@@ -397,18 +397,16 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 .reading {
-  gap: 8px;
+  gap: 18px;
   word-break: normal;
 }
 .reading p {
   line-height: 1.9;
   color: #4e616d;
 }
-.reading h3:not(:first-child) {
-  margin-top: 14px;
-}
-.reading h4 {
-  margin-top: 8px;
+.modal .reading h3 {
+  margin-bottom: 3px;
+  font-size: 15px;
 }
 .grid2,
 .grid3 {

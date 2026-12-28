@@ -771,7 +771,8 @@ export type State = Pick<
   demo: boolean;
   today: string;
 };
-export type Start = { googleId: string; authenticated: boolean; demo: boolean };
+// The practice is included when a screen that needs it opens next, which saves a second request.
+export type Start = { googleId: string; authenticated: boolean; demo: boolean; state?: State };
 export type ParseResult = Partial<PatientInput & OrderInput> & {
   name?: string;
   transcript: string;

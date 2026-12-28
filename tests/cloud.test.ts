@@ -5,31 +5,61 @@ import { BlobPreconditionFailedError } from "@vercel/blob";
 import type { State } from "../shared/schema";
 import { serve } from "./browser";
 
-test("クラウド版：暗号化して保存し、同時更新をやり直し、改ざんと権限のない要求を拒む", async (t) => {
-  process.env.VERCEL = "1";
-  process.env.SHIORI_MASTER_KEY = randomBytes(32).toString("hex");
-  process.env.BLOB_READ_WRITE_TOKEN = "test-only";
-  process.env.CRON_SECRET = "test-cron";
-  const { makeHandler } = await import("../server/cloud");
-  let row: { bytes: Buffer; etag: string } | null = null,
-    conflicts = 0,
-    writes = 0;
-  const storage = {
-    async read() {
-      return row && { ...row };
+process.env.VERCEL = "1";
+process.env.SHIORI_MASTER_KEY = randomBytes(32).toString("hex");
+process.env.BLOB_READ_WRITE_TOKEN = "test-only";
+process.env.CRON_SECRET = "test-cron";
+const { makeHandler, openStorage } = await import("../server/cloud");
+
+// Behaves like the storage service: the download address and the API label the same version
+// differently, an unchanged file is not sent again, and only the current version can be replaced.
+function service() {
+  let row: { bytes: Buffer; id: string } | null = null;
+  const count = { sent: 0, head: 0, put: 0 };
+  const fake = {
+    count,
+    conflicts: 0,
+    // Runs once in the middle of the next write, as another writer would.
+    meanwhile: undefined as (() => Promise<unknown>) | undefined,
+    get row() {
+      return row;
     },
-    async write(bytes: Buffer, etag?: string) {
-      if (conflicts > 0 || etag !== row?.etag) {
-        conflicts--;
-        throw new BlobPreconditionFailedError();
-      }
-      // Neither the database format nor a name may be readable in the stored file.
-      assert.ok(!bytes.includes("SQLite format") && !bytes.includes("佐藤"));
-      row = { bytes, etag: randomBytes(12).toString("hex") };
-      writes++;
+    api: {
+      async get(_path: string, { ifNoneMatch }: { ifNoneMatch?: string }) {
+        if (!row) return null;
+        const blob = { etag: `W/"${row.id}"` };
+        if (ifNoneMatch === blob.etag) return { statusCode: 304, stream: null, blob };
+        count.sent++;
+        return { statusCode: 200, stream: new Response(new Uint8Array(row.bytes)).body, blob };
+      },
+      async head() {
+        count.head++;
+        const etag = row!.id,
+          other = fake.meanwhile;
+        fake.meanwhile = undefined;
+        await other?.();
+        return { etag };
+      },
+      async put(_path: string, bytes: Buffer, { ifMatch }: { ifMatch?: string }) {
+        if (fake.conflicts > 0 || ifMatch !== row?.id) {
+          fake.conflicts--;
+          throw new BlobPreconditionFailedError();
+        }
+        // Neither the database format nor a name may be readable in the stored file.
+        assert.ok(!bytes.includes("SQLite format") && !bytes.includes("佐藤"));
+        row = { bytes: Buffer.from(bytes), id: randomBytes(12).toString("hex") };
+        count.put++;
+        return { etag: row.id };
+      },
     },
   };
-  const open = await serve(t, makeHandler(storage)),
+  return fake;
+}
+const instance = (fake: ReturnType<typeof service>) => makeHandler(openStorage(fake.api as any));
+
+test("クラウド版：暗号化して保存し、同時更新をやり直し、改ざんと権限のない要求を拒む", async (t) => {
+  const fake = service(),
+    open = await serve(t, instance(fake)),
     desk = open();
   assert.deepEqual(await desk.json("health"), { configured: true });
   assert.equal((await desk.send("cron")).status, 403);
@@ -41,7 +71,7 @@ test("クラウド版：暗号化して保存し、同時更新をやり直し�
   assert.match(started.headers.get("Set-Cookie")!, /^shiori_session=.*HttpOnly; Secure; SameSite=Lax/);
   const s = (await desk.json("state")) as State;
   assert.equal(s.patients.length, 8);
-  assert.equal(writes, 1);
+  assert.equal(fake.count.put, 1);
   assert.equal((await desk.send("index?shioriRoute=..%2Fstate")).status, 400);
 
   for (const [type, id] of [
@@ -67,13 +97,13 @@ test("クラウド版：暗号化して保存し、同時更新をやり直し�
     data: { id: s.patients[0].id, status: value },
     revision,
   });
-  conflicts = 2;
+  fake.conflicts = 2;
   const saved = await desk.json("action", status("入院中"));
   assert.equal(saved.state.patients[0].status, "入院中");
   assert.match(await desk.refused(409, "action", status("終了")), /更新されました/);
 
   // If it cannot be saved, nothing prepared for the reply may leave, cookies included.
-  conflicts = 5;
+  fake.conflicts = 5;
   const failed = await desk.send("auth/logout", {});
   assert.equal(failed.status, 409);
   assert.deepEqual(failed.headers.getSetCookie(), []);
@@ -85,7 +115,58 @@ test("クラウド版：暗号化して保存し、同時更新をやり直し�
   const stations = await Promise.all(others.map(async (x) => ((await x.json("state")) as State).station));
   assert.equal(new Set([...stations, s.station]).size, 4);
 
-  assert.deepEqual(await (await desk.send("cron", undefined, cron)).json(), { ok: true, removed: 0 });
-  row!.bytes[32] ^= 1;
+  // Demos unused for more than a week are removed, and the file becomes smaller.
+  const tidy = async () => (await desk.send("cron", undefined, cron)).json();
+  assert.deepEqual(await tidy(), { ok: true, removed: 0 });
+  const size = fake.row!.bytes.length;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 8 * 86400000 });
+  assert.deepEqual(await tidy(), { ok: true, removed: 4 });
+  t.mock.timers.reset();
+  assert.ok(fake.row!.bytes.length < size / 2);
+  await desk.refused(401, "state");
+
+  // A changed file is never opened.
+  await desk.json("auth/demo", {});
+  fake.row!.bytes[32] ^= 1;
+  fake.row!.id = "changed";
   assert.equal((await desk.send("state")).status, 503);
+  assert.equal((await desk.send("state")).status, 503);
+});
+
+test("クラウド版：変わっていないデータを読み直さず、別のサーバーが先に保存した変更を上書きしない", async (t) => {
+  const fake = service(),
+    [one, two] = await Promise.all([serve(t, instance(fake)), serve(t, instance(fake))]),
+    desk = one(),
+    twin = two();
+  await desk.json("auth/demo", {});
+  twin.jar.set("shiori_session", desk.jar.get("shiori_session")!);
+  const act = async (from: typeof desk, action: string, data: object) =>
+    from.json("action", { action, data, revision: ((await from.json("state")) as State).revision });
+  const [first, second] = ((await desk.json("state")) as State).patients;
+
+  // Reading again sends nothing, and the server that saved last does not have to ask for the label.
+  Object.assign(fake.count, { sent: 0, head: 0 });
+  for (let i = 0; i < 3; i++) await desk.json("state");
+  await act(desk, "patient.status", { id: first.id, status: "入院中" });
+  assert.deepEqual([fake.count.sent, fake.count.head], [0, 0]);
+  await act(twin, "patient.status", { id: second.id, status: "終了" });
+  assert.equal(fake.count.head, 1);
+  let now: State = await desk.json("state");
+  assert.deepEqual([now.patients[0].status, now.patients[1].status], ["入院中", "終了"]);
+
+  // Another server saves between the check and the write: the later request starts over.
+  const added = two();
+  fake.meanwhile = () => added.json("auth/demo", {});
+  await desk.json("feedback", { kind: "機能要望", subject: "件名", body: "架空の要望です。" });
+  assert.equal((await added.json("state")).patients.length, 8);
+  const audit = await desk.json("log", { type: "audit" });
+  assert.equal(audit.rows.filter((r: any) => r.detail.startsWith("フィードバックを送信")).length, 1);
+
+  // Many people starting on both servers at the same moment are all kept.
+  const visitors = [one(), two(), one(), two()];
+  await Promise.all(visitors.map((x) => x.json("auth/demo", {})));
+  const opened = await Promise.all(visitors.map(async (x) => ((await x.json("state")) as State).station));
+  assert.equal(new Set([...opened, now.station]).size, 5);
+  now = await twin.json("state");
+  assert.deepEqual([now.patients[0].status, now.patients[1].status], ["入院中", "終了"]);
 });

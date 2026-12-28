@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, like, lt, notInArray } from "drizzle-orm";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, createCipheriv, createDecipheriv, createHmac, scryptSync, timingSafeEqual } from "node:crypto";
@@ -438,45 +438,44 @@ export const store = {
     database().delete(originals).where(eq(originals.station, station)).run();
     database().delete(audit).where(eq(audit.station, station)).run();
   },
-  // A demo belongs to one browser. Once unused for a week it is removed to protect the shared
-  // storage limit. Registered practices are never removed here.
+  // Removes what nobody can open any more: a demo unused for a week, and a practice closed for
+  // 30 days. Everyone who could sign in to a closed practice has already left it.
   prune(now = Date.now()) {
-    const today = dateAt(now);
-    const groups = new Map<string, { ids: string[]; last: string }>();
+    const today = dateAt(now),
+      gone: string[] = [];
+    // The practices of one demo are kept or removed together.
+    const demos = new Map<string, { ids: string[]; last: string }>();
     for (const st of database().select().from(stations).all()) {
-      if (!st.demoOwner) continue;
       const raw = read<Book>("s/" + st.id, st.data);
       const last = raw.touched || raw.history?.[0]?.at?.slice(0, 10) || raw.createdAt || raw.planStart || today;
-      const group = st.demoOwner.split("/")[0],
-        prev = groups.get(group);
-      groups.set(group, {
+      if (!st.demoOwner) {
+        if (raw.closed && dateValid(last) && days(last, today) < -30) gone.push(st.id);
+        continue;
+      }
+      const owner = st.demoOwner.split("/")[0],
+        prev = demos.get(owner);
+      demos.set(owner, {
         ids: [...(prev?.ids || []), st.id],
         last: prev && prev.last > last ? prev.last : last,
       });
     }
-    const stale = Array.from(groups.values())
-      .filter((g) => dateValid(g.last) && days(g.last, today) < -7)
-      .flatMap((g) => g.ids);
+    for (const { ids, last } of Array.from(demos.values()))
+      if (dateValid(last) && days(last, today) < -7) gone.push(...ids);
     database().delete(sessions).where(lt(sessions.expires, now)).run();
-    if (!stale.length) return 0;
-    const people = database()
-      .select({ id: memberships.user })
-      .from(memberships)
-      .where(inArray(memberships.station, stale))
-      .all()
-      .map((m) => m.id);
-    if (people.length) database().delete(sessions).where(inArray(sessions.user, people)).run();
-    database().delete(memberships).where(inArray(memberships.station, stale)).run();
-    if (people.length) database().delete(users).where(inArray(users.id, people)).run();
+    if (!gone.length) return 0;
+    const people = database().select().from(memberships).where(inArray(memberships.station, gone)).all();
+    for (const m of people) this.leave(m.user, m.station);
     for (const table of [originals, audit, consents, branches])
-      database().delete(table).where(inArray(table.station, stale)).run();
-    database().delete(stations).where(inArray(stations.id, stale)).run();
-    return stale.length;
+      database().delete(table).where(inArray(table.station, gone)).run();
+    database().delete(stations).where(inArray(stations.id, gone)).run();
+    const used = database().select({ org: branches.org }).from(branches);
+    database().delete(organizations).where(notInArray(organizations.id, used)).run();
+    return gone.length;
   },
-  // VACUUM alone does not count as a change, so mark one when space was actually returned.
-  compact() {
+  // Rewrites the file without the removed records. VACUUM alone does not count as a change, so mark one.
+  compact(removed: boolean) {
     const { sql } = connection();
-    if (Number(sql.pragma("freelist_count", { simple: true })) < 64) return;
+    if (!removed && Number(sql.pragma("freelist_count", { simple: true })) < 64) return;
     sql.exec("VACUUM");
     sql.exec("UPDATE stations SET version = version WHERE id = (SELECT id FROM stations LIMIT 1)");
   },
@@ -558,6 +557,12 @@ export const store = {
       .all()
       .map((r) => ({ ...read<Record<string, string>>("c/" + r.id, r.payload), id: r.id.slice(0, 9).toUpperCase() }))
       .sort((a: any, b: any) => String(b.at).localeCompare(String(a.at)));
+  },
+  removeContact(number: string) {
+    database()
+      .delete(helpdesk)
+      .where(like(helpdesk.id, number.toLowerCase() + "%"))
+      .run();
   },
   notices(): Notice[] {
     return database()

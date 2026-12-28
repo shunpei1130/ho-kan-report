@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import { longStamp, type Notice } from "@shared/schema";
 import { rpc } from "@/lib/queryClient";
-import { A, Area, Message, Panel, Spinner, Text, useWork, Wordmark } from "./ui";
+import { A, Area, Confirm, Message, Panel, Spinner, Text, useWork, Wordmark } from "./ui";
 import { PasswordInput } from "./Entry";
 import "./public.css";
 
@@ -22,6 +22,7 @@ export function Operator() {
   const [key, setKey] = useState(""),
     [desk, setDesk] = useState<Desk | null>(null),
     [draft, setDraft] = useState({ title: "", body: "" }),
+    [erasing, setErasing] = useState<Letter | null>(null),
     [done, setDone] = useState("");
   const { working, error, run } = useWork();
   const send = (action: string, extra: object = {}, message = "") =>
@@ -139,6 +140,15 @@ export function Operator() {
                     {[longStamp(c.at), c.station, c.name, c.email, "受付番号 " + c.id].filter(Boolean).join("・")}
                   </small>
                 </div>
+                <button
+                  className="btn sm-btn danger"
+                  disabled={working}
+                  aria-label={"受付番号 " + c.id + "を削除"}
+                  onClick={() => setErasing(c)}
+                >
+                  <Trash2 size={14} />
+                  削除
+                </button>
               </li>
             ))}
           </ul>
@@ -146,6 +156,18 @@ export function Operator() {
           <p className="none">受け付けた内容はありません。</p>
         )}
       </Panel>
+      {erasing && (
+        <Confirm
+          title="受け付けた内容を削除しますか？"
+          text={`受付番号 ${erasing.id}（${erasing.name}）を削除します。元に戻せません。`}
+          action="削除する"
+          danger
+          answer={(sure) => {
+            setErasing(null);
+            if (sure) send("erase", { id: erasing.id }, "受け付けた内容を削除しました。");
+          }}
+        />
+      )}
     </main>
   );
 }

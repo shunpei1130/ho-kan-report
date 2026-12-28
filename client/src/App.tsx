@@ -63,7 +63,8 @@ function Workspace({ leave }: { leave: DeskState["leave"] }) {
   const [path] = useLocation();
   const [question, setQuestion] = useState<(Question & { answer: (ok: boolean) => void }) | null>(null),
     [toast, setToast] = useState<{ text: string; bad: boolean; at: number } | null>(null);
-  const state = useQuery<State>({ queryKey: key, refetchInterval: 90000 });
+  // The data may have just arrived together with the session.
+  const state = useQuery<State>({ queryKey: key, refetchInterval: 90000, staleTime: 10000 });
   const s = state.data;
   const status = useMemo(() => (s ? statuses(s, s.today) : new Map()), [s]);
   const notify = useCallback((text: string, bad = false) => setToast({ text, bad, at: Date.now() }), []);
@@ -219,11 +220,17 @@ function Pages() {
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [attempt, setAttempt] = useState(0);
+  const home = path === "/",
+    open = home || publicPages.test(path);
+  const begin = ({ state, ...next }: Start) => {
+    if (state) queryClient.setQueryData(key, state);
+    setSession(next);
+  };
   useEffect(() => {
     let gone = false;
     setError("");
-    rpc<Start>("/bootstrap")
-      .then((r) => gone || setSession(r))
+    rpc<Start>("/bootstrap", { state: !open })
+      .then((r) => gone || begin(r))
       .catch((e) => gone || setError(errMsg(e)));
     return () => {
       gone = true;
@@ -249,7 +256,7 @@ function Pages() {
     flushSync(() => {
       setNotice("");
       setError("");
-      setSession(next);
+      begin(next);
     });
     const to = new URLSearchParams(search).get("next") || "";
     // Only a path inside this app is accepted as the place to return to.
@@ -265,8 +272,6 @@ function Pages() {
     });
     go("/login", { force: true, replace: true });
   };
-  const home = path === "/",
-    open = home || publicPages.test(path);
   if (!home && error)
     return (
       <div className="account-page">

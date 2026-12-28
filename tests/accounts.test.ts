@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import Database from "better-sqlite3";
 import { dateAt, policy, type State } from "../shared/schema";
 import { serve, type Browser } from "./browser";
 
@@ -12,6 +13,7 @@ process.env.SHIORI_OPERATOR_KEY = "test-operator-key";
 after(() => rmSync(temp, { recursive: true, force: true }));
 const { app, errors } = await import("../server/app");
 const { registerRoutes } = await import("../server/routes");
+const { store } = await import("../server/storage");
 registerRoutes(app);
 app.use(errors);
 
@@ -19,6 +21,7 @@ const password = "test-pass-1";
 const signUp = (desk: Browser, name: string, email: string, more: object) =>
   desk.json("auth/register", { name, email, password, agree: true, ...more });
 const state = (desk: Browser): Promise<State> => desk.json("state");
+const token = (path: string) => path.replace("/invite/", "");
 async function act(desk: Browser, action: string, data: object) {
   const { revision } = await state(desk);
   return desk.json("action", { action, data, revision });
@@ -34,7 +37,12 @@ test("ログインはCookieだけで保持し、アプリ以外からの要求�
   const r = await desk.send("auth/register", { ...account, agree: true });
   assert.equal(r.status, 200);
   assert.match(r.headers.get("Set-Cookie")!, /^shiori_session=[\da-f]{60}; .*HttpOnly; SameSite=Lax$/);
-  assert.deepEqual(Object.keys(await r.json()).sort(), ["authenticated", "demo", "googleId"]);
+  // The practice arrives with the sign-in, and later only when a screen that needs it asks for it.
+  const { state: opened, ...session } = await r.json();
+  assert.deepEqual(session, { googleId: "", authenticated: true, demo: false });
+  assert.deepEqual(opened, await state(desk));
+  assert.deepEqual(await desk.json("bootstrap", {}), session);
+  assert.deepEqual(await desk.json("bootstrap", { state: true }), { ...session, state: opened });
   assert.equal((await desk.send("state", undefined, { "X-Shiori-App": "" })).status, 403);
   assert.equal((await desk.send("state", undefined, { "Sec-Fetch-Site": "cross-site" })).status, 403);
 
@@ -74,7 +82,6 @@ test("事業所IDと招待リンクから参加し、役割と複数の事業所
   const { invites } = await state(admin);
   assert.ok(!("key" in invites[0]));
   const { link } = await act(admin, "invite.renew", { id: invites[0].id });
-  const token = (path: string) => path.replace("/invite/", "");
   await nurse.refused(404, "auth/invite", { token: token(first) });
   assert.deepEqual(await nurse.json("auth/invite", { token: token(link) }), {
     ...{ station: "ひなた訪問看護", known: false },
@@ -158,7 +165,7 @@ test("デモはブラウザごとに分かれ、初期化しても登録した�
   assert.equal((await state(a)).patients.filter((p) => !p.deleted).length, 8);
   assert.deepEqual((await state(b)).patients, theirs.patients);
   const { link } = await act(a, "invite.create", { email: "guest@example.org", role: "看護師" });
-  assert.match(await b.refused(400, "auth/invite", { token: link.replace("/invite/", "") }), /デモ/);
+  assert.match(await b.refused(400, "auth/invite", { token: token(link) }), /デモ/);
 });
 
 test("問い合わせとフィードバックを運営者だけが確認し、お知らせを配信できる", async (t) => {
@@ -183,4 +190,69 @@ test("問い合わせとフィードバックを運営者だけが確認し、�
   assert.equal(notice.title, "点検のお知らせ");
   await visitor.json("operator", { key, action: "remove", id: notice.id });
   assert.deepEqual((await state(desk)).notices, []);
+
+  // Only the letter with this exact number is removed.
+  for (const id of ["", "%", number.slice(0, 8), number + "%"])
+    await visitor.refused(400, "operator", { key, action: "erase", id });
+  const left = await visitor.json("operator", { key, action: "erase", id: number });
+  assert.deepEqual(
+    left.contacts.map((c: any) => c.name),
+    ["送信 花子"],
+  );
+});
+
+test("使われなくなったデモと、閉鎖した事業所のデータだけを期限後に削除する", async (t) => {
+  const open = await serve(t, app),
+    [owner, clerk, nurse, other, visitor] = [open(), open(), open(), open(), open()];
+  await visitor.json("auth/demo", {});
+  const demo = (await state(visitor)).station;
+  await signUp(owner, "閉鎖 花子", "closing@example.org", { station: "閉鎖する事業所" });
+  const { station: closed, code } = await state(owner);
+  await signUp(clerk, "停止 太郎", "stopped@example.org", { join: true, code });
+  await signUp(nurse, "兼務 次郎", "both@example.org", { join: true, code });
+  await signUp(other, "継続 三郎", "open@example.org", { station: "続ける事業所" });
+  const { station: kept } = await state(other);
+  const { link } = await act(other, "invite.create", { email: "both@example.org", role: "看護師" });
+  await nurse.json("auth/join", { token: token(link), name: "", password, agree: true });
+  await act(other, "org.save", { name: "続ける組織" });
+  await act(owner, "org.save", { name: "閉鎖する組織" });
+  store.putFile(closed, "closed-file", Buffer.from("架空の原本"));
+  store.putFile(kept, "kept-file", Buffer.from("架空の原本"));
+  for (const m of (await state(owner)).members.filter((m) => m.email !== "closing@example.org"))
+    await act(owner, "member.save", { id: m.id, enabled: false });
+  await act(owner, "station.leave", {});
+
+  // The owner's address is free at once. That of a suspended member is still in use.
+  await signUp(owner, "閉鎖 花子", "closing@example.org", { station: "新しい事業所" });
+  const again = { name: "停止 太郎", email: "stopped@example.org", password, agree: true, station: "太郎の事業所" };
+  await clerk.refused(409, "auth/register", again);
+
+  const after = (n: number) => store.prune(Date.now() + n * 86400000),
+    exists = () => [demo, closed, kept].map((id) => !!store.station(id));
+  after(7);
+  assert.deepEqual(exists(), [true, true, true]);
+  after(8);
+  assert.deepEqual(exists(), [false, true, true]);
+  assert.equal(after(30), 0);
+  assert.equal(after(31), 1);
+  assert.deepEqual(exists(), [false, false, true]);
+  assert.equal(after(400), 0);
+
+  // Nothing about it remains, while the other practice keeps its file and organization.
+  const sql = new Database(join(temp, "practice.db"), { readonly: true });
+  t.after(() => sql.close());
+  const rows = (id: string) =>
+    ["originals", "audit", "consents", "branches", "memberships", "users"].map(
+      (table) => sql.prepare(`SELECT count(*) > 0 FROM ${table} WHERE station = ?`).pluck().get(id) as number,
+    );
+  assert.deepEqual(rows(closed), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(rows(kept), [1, 1, 1, 1, 1, 1]);
+  assert.equal(store.org(kept).name, "続ける組織");
+  assert.equal(sql.prepare("SELECT count(*) FROM organizations").pluck().get(), 1);
+  await clerk.json("auth/register", again);
+  await nurse.json("auth/login", { email: "both@example.org", password });
+  assert.deepEqual(
+    (await state(nurse)).mine.map((x) => x.name),
+    ["続ける事業所"],
+  );
 });

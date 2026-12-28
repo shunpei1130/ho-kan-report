@@ -280,7 +280,7 @@ const auth: Record<string, (req: Request, res: Response, input: any) => Promise<
     });
   },
 };
-const started = (req: Request, res: Response): Start => {
+const started = (req: Request, res: Response, whole = true): Start => {
   // A cookie issued in this response is not part of the request yet.
   const issued = String(res.getHeader("set-cookie") || "").match(/shiori_session=([\da-f]{60})/)?.[1];
   const token = issued || (res.getHeader("set-cookie") ? "" : readCookie(req, sessionCookie)),
@@ -289,6 +289,7 @@ const started = (req: Request, res: Response): Start => {
     googleId,
     authenticated: !!actor,
     demo: !!actor && !!store.station(actor.station)?.demoOwner,
+    ...(actor && whole ? { state: store.state(actor) } : {}),
   };
 };
 
@@ -434,7 +435,7 @@ export function registerRoutes(app: Express) {
     next();
   });
   app.post("/api/bootstrap", (req, res) => {
-    res.json(started(req, res));
+    res.json(started(req, res, req.body?.state === true));
   });
   app.post("/api/auth/:action", async (req, res) => {
     const action = String(req.params.action);
@@ -575,7 +576,7 @@ export function registerRoutes(app: Express) {
     const input = z
       .object({
         key: z.string().max(200),
-        action: z.enum(["open", "notice", "remove"]),
+        action: z.enum(["open", "notice", "remove", "erase"]),
         title: z.string().trim().max(150).default(""),
         body: z.string().trim().max(4000).default(""),
         id: z.string().max(80).default(""),
@@ -587,6 +588,13 @@ export function registerRoutes(app: Express) {
       store.addNotice(input.title, input.body);
     }
     if (input.action === "remove") store.removeNotice(input.id);
+    if (input.action === "erase")
+      store.removeContact(
+        z
+          .string()
+          .regex(/^[\dA-F]{9}$/, "受付番号を確認してください。")
+          .parse(input.id),
+      );
     res.json({ contacts: store.contacts(), notices: store.notices() });
   });
   app.use("/api", (_req, res) => {

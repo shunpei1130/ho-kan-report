@@ -1,4 +1,4 @@
-import { get, head, put, BlobPreconditionFailedError, BlobNotFoundError } from "@vercel/blob";
+import { get, head, put, BlobPreconditionFailedError } from "@vercel/blob";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { app, errors } from "./app";
 import { reuse } from "./files";
@@ -9,36 +9,55 @@ const path = "shiori/" + (process.env.VERCEL_ENV === "production" ? "production"
 registerRoutes(app);
 app.use(errors);
 
-export const blobStorage = {
-  async read() {
-    // Use the storage API's opaque ETag for writes, not the HTTP representation
-    // returned by the download endpoint. Bracket the uncached read for consistency.
-    const before = await head(path).catch((error) => {
-      if (error instanceof BlobNotFoundError) return null;
-      throw error;
-    });
-    if (!before) return null;
-    const result = await get(path, { access: "private", useCache: false });
-    if (!result) throw new BlobPreconditionFailedError();
-    if (result.statusCode !== 200 || !result.blob.etag) throw new Error("Snapshot unavailable");
-    const bytes = Buffer.from(await new Response(result.stream).arrayBuffer());
-    if (!before.etag || (await head(path)).etag !== before.etag) throw new BlobPreconditionFailedError();
-    return { bytes, etag: before.etag };
-  },
-  async write(bytes: Buffer, etag?: string) {
-    await put(path, bytes, {
-      access: "private",
-      contentType: "application/octet-stream",
-      addRandomSuffix: false,
-      ...(etag ? { allowOverwrite: true, ifMatch: etag } : { allowOverwrite: false }),
-    });
-  },
-};
+type Snapshot = { bytes: Buffer; web: string; etag?: string };
 
-// Tidy up unused demos once a day, and return their space to the storage limit.
+// All records are stored as one encrypted file. Uncached reads always return its newest version,
+// so a request needs one read, and one conditional write if it changed something.
+export function openStorage(api = { get, head, put }) {
+  // The version this instance saw last. Each one is encrypted with a new random value,
+  // so equal bytes always mean the same version.
+  let kept: Snapshot | null = null;
+  const storage = {
+    async read(): Promise<Snapshot | null> {
+      const last = kept;
+      // An unchanged file is confirmed without downloading it again.
+      const r = await api.get(path, { access: "private", useCache: false, ifNoneMatch: last?.web || undefined });
+      if (!r) return (kept = null);
+      if (r.statusCode === 304) {
+        if (!last) throw new Error("Snapshot unavailable");
+        return last;
+      }
+      const bytes = Buffer.from(await new Response(r.stream).arrayBuffer());
+      return (kept = { bytes, web: r.blob.etag, etag: kept?.bytes.equals(bytes) ? kept.etag : undefined });
+    },
+    async write(bytes: Buffer, base: Snapshot | null) {
+      let etag = base?.etag;
+      if (base && !etag) {
+        // The storage API labels versions differently from the download address. Ask for its label
+        // first, then make sure that the version it describes is still the one that was read.
+        etag = (await api.head(path)).etag;
+        if (!etag || !(await storage.read())?.bytes.equals(base.bytes)) throw new BlobPreconditionFailedError();
+      }
+      const saved = await api.put(path, bytes, {
+        access: "private",
+        contentType: "application/octet-stream",
+        addRandomSuffix: false,
+        ...(etag ? { allowOverwrite: true, ifMatch: etag } : { allowOverwrite: false }),
+      });
+      kept = { bytes, web: "", etag: saved.etag };
+    },
+    // After any failure the next read starts from a complete copy.
+    forget() {
+      kept = null;
+    },
+  };
+  return storage;
+}
+
+// Runs once a day. Removes unused demos and closed practices, and returns their space.
 function tidy() {
   const removed = store.prune();
-  store.compact();
+  store.compact(removed > 0);
   return Buffer.from(JSON.stringify({ ok: true, removed }));
 }
 async function readBody(req: IncomingMessage) {
@@ -60,7 +79,7 @@ async function readBody(req: IncomingMessage) {
 }
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-export function makeHandler(storage = blobStorage) {
+export function makeHandler(storage = openStorage()) {
   return async (req: IncomingMessage, res: ServerResponse) => {
     const end = res.end.bind(res);
     // Nothing prepared by an attempt that was not saved may reach the browser, cookies included.
@@ -107,7 +126,7 @@ export function makeHandler(storage = blobStorage) {
               before?.bytes ?? null,
               async () => (cron ? tidy() : await perform(req, res, url.pathname, body)),
               async (data) => {
-                if (res.statusCode < 400) await storage.write(data, before?.etag);
+                if (res.statusCode < 400) await storage.write(data, before);
               },
             );
             res.end = end;
@@ -115,6 +134,7 @@ export function makeHandler(storage = blobStorage) {
             end(response);
             return;
           } catch (error) {
+            storage.forget();
             if (!(error instanceof BlobPreconditionFailedError) || attempt === 5) throw error;
             await pause(60 * attempt + Math.random() * 120);
           }
