@@ -1,5 +1,6 @@
 {
   "framework": null,
+  "regions": ["hnd1"],
   "buildCommand": "VITE_CLOUD=1 npm run build",
   "outputDirectory": "dist/public",
   "rewrites": [{ "source": "/api/:route*", "destination": "/api/index?shioriRoute=:route*" }],

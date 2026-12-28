@@ -2,7 +2,7 @@ import PDFDocument from "pdfkit";
 import sharp from "sharp";
 import { join } from "node:path";
 import { createWorker, OEM, type Worker } from "tesseract.js";
-import { PDFiumLibrary } from "@hyzyla/pdfium/inline";
+import type { PDFiumLibrary } from "@hyzyla/pdfium/inline";
 import { requireIt } from "./storage";
 
 async function render(d: Record<string, string>) {
@@ -137,7 +137,7 @@ export async function processDocument(msg: any) {
     for (const src of msg.op === "preview" ? [msg.data] : msg.data) {
       const bytes = Buffer.from(src, "base64");
       const pdf = bytes.subarray(0, 5).toString() === "%PDF-";
-      if (pdf) lib ??= await PDFiumLibrary.init({ disableBase64Warning: true });
+      if (pdf) lib ??= await (await import("@hyzyla/pdfium/inline")).PDFiumLibrary.init({ disableBase64Warning: true });
       const doc = pdf ? await lib!.loadDocument(bytes) : null;
       try {
         const n = doc?.getPageCount() ?? 1;
