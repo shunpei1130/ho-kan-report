@@ -1,0 +1,205 @@
+import { useState } from "react";
+import { Check } from "lucide-react";
+import { longDate, periodEnd, planEnd, tiers, type Tier } from "@shared/schema";
+import { Message, PageTitle, Panel, Spinner, useDesk, useWork } from "./ui";
+import { Meter } from "./Dashboard";
+
+type Cycle = "月払い" | "年払い";
+export const yen = (n: number) => "¥" + n.toLocaleString("ja-JP");
+export const cycleName = (c: Cycle) => (c === "年払い" ? "年額" : "月額");
+const priceOf = (t: Tier, c: Cycle) => (c === "年払い" ? t.annual : t.monthly);
+const featuresOf = (t: Tier) => [
+  "患者" + (Number.isFinite(t.patients) ? t.patients + "名まで" : "無制限"),
+  "指示書" + (Number.isFinite(t.orders) ? "月" + t.orders + "件まで" : "無制限"),
+  "OCR" + (Number.isFinite(t.ocr) ? "月" + t.ocr + "回まで" : "無制限"),
+  "依頼文作成無制限",
+  "CSV機能",
+];
+
+export function Plan() {
+  const { s, manage, act, ask, notify } = useDesk();
+  const { tier, cycle } = s.settings,
+    current = tiers[tier],
+    trialOver = s.trialEnd < s.today,
+    ends = planEnd(s);
+  const [shown, setShown] = useState<Cycle>(tier ? cycle : "月払い"),
+    [code, setCode] = useState("");
+  const select = useWork(),
+    promo = useWork();
+  const choose = async (index: number) => {
+    const t = tiers[index];
+    if (
+      !(await ask({
+        title: "プランを変更しますか？",
+        text: index
+          ? `${t.name}（${cycleName(shown)}${yen(priceOf(t, shown))}）に変更します。検証版のため決済は行わず、料金は請求されません。`
+          : `トライアルに戻します。${longDate(s.trialEnd)}まで無料で利用できます。`,
+        action: "変更する",
+      }))
+    )
+      return;
+    select.run(() => act("plan.select", { tier: index, cycle: shown }, "プランを「" + t.name + "」に変更しました。"));
+  };
+  const apply = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!code.trim()) return promo.setError("プロモコードを入力してください。");
+    promo.run(async () => {
+      const { state } = await act("plan.promo", { code });
+      setCode("");
+      notify("プロモコードを適用しました。無料期間は" + longDate(state!.trialEnd) + "までです。");
+    });
+  };
+  const cancel = async () => {
+    const until = longDate(periodEnd(s, s.today));
+    if (
+      !s.cancelOn &&
+      !(await ask({
+        title: "解約を予約しますか？",
+        text: until + "までは今のプランを使えます。その後は、閲覧とデータの出力だけができます。予約は取り消せます。",
+        action: "解約を予約する",
+        danger: true,
+      }))
+    )
+      return;
+    select.run(() =>
+      act("plan.cancel", { cancel: !s.cancelOn }, s.cancelOn ? "解約の予約を取り消しました。" : "解約を予約しました。"),
+    );
+  };
+  return (
+    <>
+      <PageTitle title="プラン管理" desc="料金プランの確認と変更を行います。" />
+      <div className="split even level">
+        <Panel title="現在のプラン">
+          <div className="stack">
+            <div className="plan-now">
+              <b>{current.name}</b>
+              <span>
+                <strong>{yen(priceOf(current, tier ? cycle : "月払い"))}</strong>
+                {cycleName(tier ? cycle : "月払い")}
+              </span>
+              <small className={s.locked ? "danger" : "muted"}>
+                {s.locked
+                  ? longDate(ends) + "に終了しました"
+                  : !tier
+                    ? longDate(s.trialEnd) + "まで無料"
+                    : s.cancelOn
+                      ? longDate(s.cancelOn) + "に解約予定"
+                      : "現在の期間：" + longDate(periodEnd(s, s.today)) + "まで"}
+              </small>
+            </div>
+            <Meter name="登録患者数" used={s.usage.patients} max={current.patients} unit="名" />
+            <Meter name="今月の指示書作成" used={s.usage.orders} max={current.orders} unit="件" />
+            <Meter name="今月のOCR" used={s.usage.ocr} max={current.ocr} unit="回" />
+            {!tier && (
+              <div className="meter">
+                <span>無料期間</span>
+                <b>{longDate(s.trialEnd)}まで</b>
+              </div>
+            )}
+          </div>
+        </Panel>
+        <Panel title="支払い方法">
+          <div className="stack tight">
+            <p>支払い方法が設定されていません。</p>
+            {!tier && <p>無料期間終了後はプランを選択してください。</p>}
+            <p className="muted">検証版には決済機能がないため、どのプランを選んでも料金は発生しません。</p>
+            {tier > 0 && manage && !s.locked && (
+              <div>
+                <button className="btn sm-btn" disabled={select.working} onClick={cancel}>
+                  {s.cancelOn ? "解約の予約を取り消す" : "解約を予約する"}
+                </button>
+              </div>
+            )}
+          </div>
+        </Panel>
+      </div>
+      <Panel
+        title="プラン一覧"
+        desc={manage ? undefined : "プランの変更は、事業所管理者のみ行えます。"}
+        actions={
+          <>
+            <small className="muted">年額は1ヶ月分お得です</small>
+            <div className="tabs" role="group" aria-label="料金の表示">
+              {(["月払い", "年払い"] as const).map((c) => (
+                <button
+                  type="button"
+                  key={c}
+                  className={shown === c ? "on" : ""}
+                  aria-pressed={shown === c}
+                  onClick={() => setShown(c)}
+                >
+                  {cycleName(c)}
+                </button>
+              ))}
+            </div>
+          </>
+        }
+      >
+        <div className="stack">
+          <Message text={select.error} bad />
+          <ul className="plans">
+            {tiers.map((t, i) => {
+              const on = i === tier && (!i || (shown === cycle && !s.locked));
+              return (
+                <li key={t.name} className={i === tier ? "current" : ""}>
+                  <h3>{t.name}</h3>
+                  <p className="plan-price">
+                    <strong>{yen(priceOf(t, shown))}</strong>
+                    {cycleName(shown)}
+                  </p>
+                  {!i && (
+                    <small className="muted">
+                      {trialOver ? longDate(s.trialEnd) + "に終了" : longDate(s.trialEnd) + "まで無料"}
+                    </small>
+                  )}
+                  <ul>
+                    {featuresOf(t).map((text) => (
+                      <li key={text}>
+                        <Check size={15} />
+                        {text}
+                      </li>
+                    ))}
+                  </ul>
+                  <button
+                    className={on ? "btn" : "btn primary"}
+                    disabled={!manage || select.working || on || (!i && trialOver)}
+                    onClick={() => choose(i)}
+                  >
+                    {on ? "現在のプラン" : "プランを選択"}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </Panel>
+      <Panel title="プロモコード" desc="プロモコードをお持ちの方はこちら">
+        {s.trialRedeemed ? (
+          <p className="muted">プロモコードは適用済みです。</p>
+        ) : (
+          <form className="stack tight" onSubmit={apply} noValidate>
+            <div className="with-action">
+              <input
+                aria-label="プロモコード"
+                placeholder="プロモコードを入力してください。"
+                autoComplete="off"
+                maxLength={40}
+                value={code}
+                disabled={!manage}
+                onChange={(e) => {
+                  setCode(e.target.value);
+                  promo.setError("");
+                }}
+              />
+              <button className="btn primary" disabled={!manage || promo.working}>
+                {promo.working && <Spinner />}
+                適用
+              </button>
+            </div>
+            <Message text={promo.error} bad />
+          </form>
+        )}
+      </Panel>
+    </>
+  );
+}

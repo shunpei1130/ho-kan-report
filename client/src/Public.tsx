@@ -1,30 +1,25 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
-  ArrowLeft,
   ArrowRight,
-  BellRing,
-  BookOpen,
   Check,
   ChevronRight,
   CirclePlay,
-  Eye,
-  EyeOff,
-  FileCheck2,
+  FileSpreadsheet,
   FolderOpen,
-  LockKeyhole,
+  History,
   Menu,
   Minus,
   Plus,
   Users,
-  UserRoundPlus,
   X,
 } from "lucide-react";
-import { kinds, policy, tiers, type Start } from "@shared/schema";
-import { go, Wordmark, Spinner, Modal, F, Message, useWork } from "./ui";
+import { defaultKinds, policy, tiers } from "@shared/schema";
+import { A, Area, Message, Modal, Spinner, Text, useWork, Wordmark } from "./ui";
 import { rpc } from "@/lib/queryClient";
+import type { EntryProps } from "./Entry";
 import "./public.css";
 
-type PublicProps = { session: Start; enter: (a: string, data?: any) => Promise<void> };
+const trial = tiers[0];
 const sections = [
   ["features", "主な機能"],
   ["guide", "使い方"],
@@ -34,16 +29,18 @@ const sections = [
 const faqs = [
   [
     "どの指示書に対応していますか？",
-    kinds.join("、") +
-      "の5種類です。種類ごとに終了日の候補を表示し、期間の超過や同月の発行件数を確認できます。",
+    defaultKinds()
+      .map((k) => k.name)
+      .join("、") +
+      "の5種類です。種類ごとの最長の有効期間から終了日の候補を表示し、期間の超過や重なりがあれば注意を表示します。",
   ],
   [
     "手持ちの患者台帳を取り込めますか？",
-    "はい。CSVまたはTSVで取り込めます。氏名などの列を確認し、取り込み対象を選んで登録します。患者情報の手入力や、保険証などからの読み取りにも対応しています。",
+    "はい。ひな形のCSVをダウンロードして入力すると、患者も指示書もまとめて登録できます。患者情報の手入力や、保険証などからの読み取りにも対応しています。",
   ],
   [
     "複数のスタッフで使えますか？",
-    "事業所を作成した管理者が参加コードを発行し、職員がそれぞれのアカウントで参加します。管理者・職員・閲覧のみの3段階で権限を設定できます。職員数による料金の変更はありません。",
+    "使えます。事業所管理者がスタッフを招待し、「事業所管理者」「看護師」「事務職員」の役割を設定します。スタッフの人数による追加料金はありません。",
   ],
   [
     "スマートフォンでも使えますか？",
@@ -51,70 +48,113 @@ const faqs = [
   ],
   [
     "無料で使える範囲を教えてください。",
-    "フリーでは患者10名まで登録できます。この検証版ではどのプランを選択しても請求は発生しません。デモは登録なしで使えます。",
+    `登録から1年間、患者${trial.patients}名まで無料です。指示書の作成は月${trial.orders}件、書類の読み取りは月${trial.ocr}回まで使えます。クレジットカードの登録は不要です。`,
   ],
   [
     "実際の患者情報を使えますか？",
-    "いいえ。現在は操作を試すための検証版です。氏名や連絡先、アップロードする書類には架空のデータだけをお使いください。メールは接続設定が済むまでアプリ内の通知履歴にのみ保存されます。",
+    "いいえ。現在は操作を試すための検証版です。氏名や連絡先、アップロードする書類には、架空のデータだけを使ってください。",
   ],
 ];
 const features = [
   [
     "写真やPDFを読み取り",
-    "スマホで撮った指示書から、患者名や指示期間を抽出。原本と見比べて、修正してから登録できます。",
+    "スマートフォンで撮った指示書から、患者名や指示期間を抽出。原本と見比べて、修正してから登録できます。",
+  ],
+  ["期限が近い指示書がわかる", "5種類の指示書に対応。誰の指示書がいつ切れるのかを、期限が近い順に確認できます。"],
+  ["医師への依頼文を作成", "患者と医療機関を選び、指示書の発行を依頼する文書を作成。A4のPDFで保存できます。"],
+];
+const steps = [
+  ["アカウントを登録", "メールアドレスとパスワードで登録します。カード情報の入力は不要です。"],
+  [
+    "事業所を作成、または参加",
+    "管理者は事業所を登録します。スタッフは、管理者から届いた招待リンクか事業所IDで参加します。",
   ],
   [
-    "期限が近づいたらお知らせ",
-    "5種類の指示書に対応。いつ、誰の指示書が切れるのか、期限が近い順に確認できます。",
+    "患者と指示書を登録",
+    "患者台帳をCSVで取り込み、写真やPDFの指示書を読み取ります。内容を確認して保存すると、期限の一覧に加わります。",
   ],
-  ["更新依頼書をすぐに作成", "患者名や医師名を差し込んで、依頼文とFAX送付状を作成。A4のPDFで出力できます。"],
 ];
-export function Policy({ close, privacy = false }: { close: () => void; privacy?: boolean }) {
+const terms = [
+  [
+    "サービスの内容",
+    "訪看しおりは、訪問看護指示書の期限管理と、発行依頼の文書作成を支援するサービスです。現在は、操作を確認するための検証版として提供しています。",
+  ],
+  [
+    "登録できる情報",
+    "登録できるのは架空の情報だけです。実在する患者や職員の個人情報、医療情報、本人確認書類は登録しないでください。",
+  ],
+  [
+    "アカウントの管理",
+    "アカウントは1人に1つ登録し、共用しないでください。事業所IDと招待リンクは、事業所の中だけで共有してください。スタッフが退職したときは、事業所管理者が「マスタ設定」から削除してください。",
+  ],
+  [
+    "読み取りと期限の表示",
+    "書類の読み取りと要約には、誤りや抜けが生じます。必ず原本と照合してください。期限や注意の表示は確認の目安です。医療上の判断や、診療報酬を算定できるかどうかを示すものではありません。",
+  ],
+  ["料金", "検証版には決済機能がありません。どのプランを選んでも料金は発生しません。"],
+  [
+    "変更と終了",
+    "検証版の内容は、予告なく変更または終了することがあります。その際に、保存した内容が失われる場合があります。正式な台帳としては使わず、必要なデータはバックアップを保存してください。",
+  ],
+];
+const privacy = [
+  [
+    "保存する情報",
+    "アカウントの氏名とメールアドレス、登録した患者・指示書・依頼文、アップロードした原本、操作の履歴、お問い合わせの内容を保存します。規約に同意したときは、日時、規約のバージョン、IPアドレスも記録します。パスワードは、元の文字列に戻せない形で保存します。",
+  ],
+  ["利用目的", "サービスの提供、不具合の調査、お問い合わせへの対応、不正な利用の防止に使います。"],
+  ["共有の範囲", "登録した内容は、同じ事業所のスタッフに役割に応じて表示されます。ほかの事業所には表示されません。"],
+  [
+    "外部サービス",
+    "サーバーとデータの保存には、Vercelのクラウドサービスを使います。書類の読み取りと要約はこのサーバーの中で処理し、外部のAIサービスには送信しません。",
+  ],
+  ["Cookie", "ログイン状態の維持と、デモの続きを表示するために使います。広告や行動の追跡には使いません。"],
+  ["削除の依頼", "アカウントや登録内容の削除は、トップページの「お問い合わせ」から依頼できます。"],
+];
+export function Policy({ close, privacy: isPrivacy = false }: { close: () => void; privacy?: boolean }) {
   return (
     <Modal
-      title={privacy ? "データの取り扱い" : "検証版の利用規約"}
-      subtitle={policy}
+      title={isPrivacy ? "プライバシーポリシー" : "利用規約"}
       onClose={close}
       foot={
-        <button className="btn primary" onClick={close}>
+        <button type="button" className="btn primary" onClick={close}>
           閉じる
         </button>
       }
     >
       <div className="reading">
-        <h3>操作の確認を目的としたサービスです</h3>
-        <p>
-          登録、閲覧、依頼書の作成は架空の情報に限ります。実在する患者・職員の個人情報、医療情報、本人確認書類は入力・アップロードしないでください。デモの名称や連絡先は架空です。
-        </p>
-        <h3>データの保存と共有</h3>
-        <p>
-          入力した情報、添付書類、利用アカウント、規約に同意した日時と版、操作履歴を検証環境のサーバーに保存します。同じ事業所の職員には権限に応じて登録内容が共有されます。参加コードは事業所内で管理してください。
-        </p>
-        <h3>読み取りと期限通知</h3>
-        <p>
-          読み取りや要約は検証環境内で処理します。誤読や抜けが生じるため原本と照合してください。期限や発行件数の表示は確認の目安であり、医療判断や算定の可否を示すものではありません。通知の到達は保証しません。
-        </p>
-        <h3>料金と保存期間</h3>
-        <p>
-          有料プランの価格は想定です。検証環境では契約・決済・FAX送信は行いません。環境を更新または終了すると保存内容が消えることがあります。正式な台帳として使用しないでください。
-        </p>
-        <h3>お問い合わせ</h3>
-        <p>
-          入力された内容は運営確認用の受付記録として保存します。外部へのメール転送は行いません。操作上の不具合やデータ削除のご相談は、トップページの「お問い合わせ」から受け付けます。
-        </p>
+        <p className="micro">バージョン：{policy}</p>
+        {(isPrivacy ? privacy : terms).map(([title, text]) => (
+          <section key={title}>
+            <h3>{title}</h3>
+            <p>{text}</p>
+          </section>
+        ))}
       </div>
     </Modal>
   );
 }
 function Contact({ close }: { close: () => void }) {
   const [done, setDone] = useState(""),
-    { working, error, run } = useWork();
+    [v, setV] = useState({ name: "", email: "", body: "" });
+  const { working, error, run } = useWork();
+  const put = (key: keyof typeof v) => ({
+    value: v[key],
+    change: (text: string) => setV({ ...v, [key]: text }),
+    req: true,
+  });
   return (
-    <Modal title="お問い合わせ" onClose={close} size="sm">
+    <Modal
+      title="お問い合わせ"
+      onClose={close}
+      size="sm"
+      busy={working}
+      keep={!done && !!(v.name || v.email || v.body)}
+    >
       {done ? (
         <div className="stack">
-          <Message text={"受付番号：" + done} />
-          <p>検証用の受付一覧に保存しました。メールは送信されません。</p>
+          <Message text={"お問い合わせを受け付けました。\n受付番号：" + done} />
+          <p>確認メールは届きません。受付番号を控えてください。</p>
           <button className="btn primary" onClick={close}>
             閉じる
           </button>
@@ -124,86 +164,77 @@ function Contact({ close }: { close: () => void }) {
           className="stack"
           onSubmit={(e) => {
             e.preventDefault();
-            const data = Object.fromEntries(new FormData(e.currentTarget));
-            run(async () => setDone((await rpc("/contact", data)).number));
+            run(async () => setDone((await rpc<{ number: string }>("/contact", v)).number));
           }}
         >
-          <p className="muted">検証用の受付フォームです。個人情報や患者情報は入力しないでください。</p>
-          <F title="事業所名・お名前" req>
-            <input name="name" maxLength={100} required placeholder="架空の事業所名" />
-          </F>
-          <F title="連絡先メールアドレス" req>
-            <input name="email" type="email" required placeholder="info@example.com" />
-          </F>
-          <F title="ご相談内容" req>
-            <textarea rows={4} name="body" required maxLength={2000} />
-          </F>
+          <p className="muted">患者の氏名などの個人情報は書かないでください。</p>
+          <Text title="お名前" maxLength={70} autoComplete="name" {...put("name")} />
+          <Text title="メールアドレス" type="email" maxLength={180} autoComplete="email" {...put("email")} />
+          <Area title="お問い合わせ内容" rows={5} maxLength={2000} {...put("body")} />
           <Message text={error} bad />
           <button disabled={working} className="btn primary">
-            {working && <Spinner />}内容を登録する
+            {working && <Spinner />}
+            送信する
           </button>
         </form>
       )}
     </Modal>
   );
 }
-export function Landing({ session, enter }: PublicProps) {
+export function Landing({ session, enter }: EntryProps) {
   const [nav, setNav] = useState(false),
     [annual, setAnnual] = useState(false),
-    [modal, setModal] = useState("");
-  const [demoWarning, setDemoWarning] = useState(false);
+    [modal, setModal] = useState(""),
+    [switching, setSwitching] = useState(false);
   const { working, error, run } = useWork();
-  const demo = () => {
-    if (session.authenticated && !session.demo) {
-      setDemoWarning(true);
-      return;
-    }
-    run(() => enter("demo"));
-  };
-  const scroll = (id: string) => {
+  const signedIn = session.authenticated && !session.demo;
+  const demo = () => (signedIn ? setSwitching(true) : run(() => enter("demo")));
+  const behavior = () =>
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches ? ("auto" as const) : ("smooth" as const);
+  const toTop = () => {
     setNav(false);
-    document
-      .getElementById(id)
-      ?.scrollIntoView({
-        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-      });
+    window.scrollTo({ top: 0, behavior: behavior() });
   };
-  const links = sections.map(([id, l]) => (
-    <button key={id} onClick={() => scroll(id)}>
-      {l}
+  const links = sections.map(([id, label]) => (
+    <button
+      key={id}
+      onClick={() => {
+        setNav(false);
+        document.getElementById(id)?.scrollIntoView({ behavior: behavior() });
+      }}
+    >
+      {label}
     </button>
   ));
-  const tryBtn = (label = "無料で始める") => (
-    <a href="#/register" className="btn primary lp-primary">
-      {label}
+  const start = (
+    <A to="/register" className="btn primary lp-primary">
+      無料で始める
       <ArrowRight size={19} />
-    </a>
+    </A>
   );
-  const demoBtn = (
+  const demoButton = (
     <button className="btn outline" onClick={demo} disabled={working}>
-      {working ? <Spinner /> : <CirclePlay size={21} />}デモを試す
+      {working ? <Spinner /> : <CirclePlay size={21} />}
+      デモを試す
     </button>
   );
-  const isSigned = session.authenticated && !session.demo;
+  const account = (className?: string) => (
+    <A to={signedIn ? "/dashboard" : "/login"} className={className}>
+      {signedIn ? "管理画面へ" : "ログイン"}
+    </A>
+  );
   return (
     <div className="landing">
       <header className="lp-nav">
         <div className="lp-width nav-frame">
-          <Wordmark
-            onClick={() => {
-              setNav(false);
-              window.scrollTo({ top: 0, behavior: "smooth" });
-            }}
-          />
+          <Wordmark onClick={toTop} />
           <nav aria-label="サービス案内">{links}</nav>
           <div className="lp-profile">
-            <a href={isSigned ? "#/app" : "#/login"} className="login-link">
-              {isSigned ? "管理画面へ" : "ログイン"}
-            </a>
-            <a className="btn primary" href="#/register">
+            {account("login-link")}
+            <A className="btn primary" to="/register">
               無料で始める
               <ChevronRight size={17} />
-            </a>
+            </A>
             <button
               className="icon-btn nav-toggle"
               aria-expanded={nav}
@@ -215,9 +246,9 @@ export function Landing({ session, enter }: PublicProps) {
           </div>
         </div>
         {nav && (
-          <nav className="nav-mobile">
+          <nav className="nav-mobile" aria-label="メニュー">
             {links}
-            <a href={isSigned ? "#/app" : "#/login"}>{isSigned ? "管理画面へ" : "ログイン"}</a>
+            {account()}
           </nav>
         )}
       </header>
@@ -234,19 +265,19 @@ export function Landing({ session, enter }: PublicProps) {
               <strong>もっとかんたんに。</strong>
             </h1>
             <p className="hero-copy">
-              写真やPDFから指示書を読み取り、期限前にお知らせ。
+              写真やPDFから指示書を読み取り、期限が近い順に表示。
               <br className="desktop-break" />
-              医師への更新依頼書も、そのまま作成できます。
+              医師への依頼文も、そのまま作成できます。
             </p>
             <div className="hero-actions">
               <div className="lp-cta">
-                {tryBtn()}
-                {demoBtn}
+                {start}
+                {demoButton}
               </div>
               <div className="hero-checks">
                 <span>
                   <Check />
-                  患者10名まで無料
+                  患者{trial.patients}名まで1年間無料
                 </span>
                 <span>
                   <Check />
@@ -258,7 +289,7 @@ export function Landing({ session, enter }: PublicProps) {
           </div>
           <div className="hero-visual">
             <img
-              src="./nurse.webp"
+              src="/nurse.webp"
               alt="期限をカレンダーで確認しながらタブレットを操作する訪問看護師"
               width="1260"
               height="945"
@@ -277,22 +308,24 @@ export function Landing({ session, enter }: PublicProps) {
             <div className="feature-list">
               {features.map(([title, copy], i) => (
                 <article key={title}>
-                  <img src={"./feature-" + i + ".webp"} alt="" width="180" height="153" loading="lazy" />
+                  <img src={"/feature-" + i + ".webp"} alt="" width="180" height="153" loading="lazy" />
                   <h3>{title}</h3>
                   <p>{copy}</p>
                 </article>
               ))}
             </div>
             <div className="more-features">
-              {[
-                [Users, "患者台帳・メモ"],
-                [FolderOpen, "原本の保管・閲覧"],
-                [BellRing, "種類別の通知設定"],
-                [FileCheck2, "依頼履歴の共有"],
-              ].map(([Icon, t]: any) => (
-                <span key={t}>
+              {(
+                [
+                  [Users, "患者の情報と連絡先"],
+                  [FolderOpen, "原本の保管・閲覧"],
+                  [FileSpreadsheet, "CSVの取り込み・出力"],
+                  [History, "依頼文と操作の履歴"],
+                ] as const
+              ).map(([Icon, text]) => (
+                <span key={text}>
                   <Icon />
-                  {t}
+                  {text}
                 </span>
               ))}
             </div>
@@ -309,25 +342,15 @@ export function Landing({ session, enter }: PublicProps) {
               <br />
               ブラウザからすぐに使えます。
             </p>
-            {demoBtn}
+            {demoButton}
           </div>
           <ol>
-            {[
-              ["アカウントを登録", "メールアドレスとパスワードで登録します。カード情報の入力は不要です。"],
-              [
-                "事業所を作成、または参加",
-                "管理者は事業所の情報を登録します。職員は管理者から届いた参加コードで同じ台帳を使えます。",
-              ],
-              [
-                "患者と指示書を登録",
-                "台帳をCSVで取り込むか、写真やPDFの指示書を読み取ります。内容を確認して保存すると、期限一覧に反映されます。",
-              ],
-            ].map(([t, c], i) => (
-              <li key={t}>
+            {steps.map(([title, copy], i) => (
+              <li key={title}>
                 <b>0{i + 1}</b>
                 <div>
-                  <h3>{t}</h3>
-                  <p>{c}</p>
+                  <h3>{title}</h3>
+                  <p>{copy}</p>
                 </div>
               </li>
             ))}
@@ -339,35 +362,36 @@ export function Landing({ session, enter }: PublicProps) {
               <span>PRICING</span>
               <h2>料金プラン</h2>
             </div>
-            <p className="center">事業所ごとの登録患者数で選べます。職員数による追加料金はありません。</p>
-            <div className="cycle">
-              {["月払い", "年払い"].map((v, i) => (
-                <button key={i} aria-pressed={annual === !!i} onClick={() => setAnnual(!!i)}>
-                  {v}
+            <p className="center">事業所ごとの登録患者数で選べます。スタッフの人数による追加料金はありません。</p>
+            <div className="cycle" role="group" aria-label="支払い方法">
+              {["月払い", "年払い"].map((label, i) => (
+                <button key={label} aria-pressed={annual === !!i} onClick={() => setAnnual(!!i)}>
+                  {label}
                 </button>
               ))}
             </div>
             <div className="price-grid">
-              {tiers.map((p, i) => (
-                <article key={p.name}>
-                  <h3>{p.name}</h3>
-                  <p>患者{isFinite(p.limit) ? p.limit + "名まで" : "数無制限"}</p>
+              {tiers.map((t, i) => (
+                <article key={t.name}>
+                  <h3>{t.name}</h3>
+                  <ul>
+                    <li>患者{isFinite(t.patients) ? t.patients + "名まで" : "数は無制限"}</li>
+                    <li>指示書{isFinite(t.orders) ? "は月" + t.orders + "件まで" : "は無制限"}</li>
+                    <li>読み取り{isFinite(t.ocr) ? "は月" + t.ocr + "回まで" : "は無制限"}</li>
+                  </ul>
                   <div className="price">
-                    <b>{(annual ? p.annual : p.monthly).toLocaleString("ja-JP")}</b> 円{" "}
-                    <small>/ {annual ? "年" : "月"}</small>
+                    <b>{(annual ? t.annual : t.monthly).toLocaleString("ja-JP")}</b> 円{" "}
+                    <small>{i ? "/ " + (annual ? "年" : "月") : "/ 1年間"}</small>
                   </div>
-                  <a
-                    href={"#/register/" + i + (annual ? "/year" : "")}
-                    className={i === 0 ? "btn primary" : "btn outline"}
-                  >
-                    {i === 0 ? "無料で始める" : "このプランを試す"}
+                  <A to="/register" className={i ? "btn outline" : "btn primary"} aria-label={t.name + "で始める"}>
+                    無料で始める
                     <ChevronRight size={15} />
-                  </a>
+                  </A>
                 </article>
               ))}
             </div>
             <p className="price-note">
-              すべて税込の想定価格です。検証版のため、どのプランでも請求は発生しません。
+              税込の予定価格です。年払いは1ヶ月分お得です。検証版のため、どのプランでも請求は発生しません。登録後にプラン管理で変更できます。
             </p>
           </div>
         </section>
@@ -398,298 +422,48 @@ export function Landing({ session, enter }: PublicProps) {
               操作をお試しください。
             </h2>
             <div className="lp-cta">
-              {tryBtn()}
-              {demoBtn}
+              {start}
+              {demoButton}
             </div>
             <Message text={error} bad />
           </div>
         </section>
       </main>
       <footer className="lp-width">
-        <Wordmark onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })} />
-        <nav>
+        <Wordmark onClick={toTop} />
+        <nav aria-label="規約とお問い合わせ">
           <button onClick={() => setModal("terms")}>利用規約</button>
-          <button onClick={() => setModal("privacy")}>データの取り扱い</button>
+          <button onClick={() => setModal("privacy")}>プライバシーポリシー</button>
           <button onClick={() => setModal("contact")}>お問い合わせ</button>
         </nav>
         <small>© 訪看しおり</small>
       </footer>
-      {modal === "contact" ? (
-        <Contact close={() => setModal("")} />
-      ) : (
-        modal && <Policy close={() => setModal("")} privacy={modal === "privacy"} />
-      )}
-      {demoWarning && (
+      {modal === "contact" && <Contact close={() => setModal("")} />}
+      {["terms", "privacy"].includes(modal) && <Policy close={() => setModal("")} privacy={modal === "privacy"} />}
+      {switching && (
         <Modal
           title="デモに切り替えますか？"
           size="sm"
-          onClose={() => setDemoWarning(false)}
+          onClose={() => setSwitching(false)}
+          busy={working}
           foot={
             <div className="inline end">
-              <button className="btn" onClick={() => setDemoWarning(false)}>
-                戻る
+              <button className="btn" onClick={() => setSwitching(false)} disabled={working}>
+                キャンセル
               </button>
               <button className="btn primary" disabled={working} onClick={() => run(() => enter("demo"))}>
-                デモに切り替え
+                {working && <Spinner />}
+                デモに切り替える
               </button>
             </div>
           }
         >
-          <p>現在の事業所からログアウトします。登録内容はそのまま残り、再ログインで戻れます。</p>
-          <Message text={error} bad />
+          <div className="stack">
+            <p>今の事業所からログアウトします。登録した内容は残り、もう一度ログインすると続きから使えます。</p>
+            <Message text={error} bad />
+          </div>
         </Modal>
       )}
     </div>
-  );
-}
-
-declare global {
-  interface Window {
-    google?: any;
-  }
-}
-function GoogleSign({ clientId, callback }: { clientId: string; callback: (credential: string) => void }) {
-  const ref = useRef<HTMLDivElement>(null),
-    cb = useRef(callback);
-  cb.current = callback;
-  const [bad, setBad] = useState(false);
-  useEffect(() => {
-    if (!clientId) return;
-    const render = () => {
-      if (!window.google?.accounts?.id || !ref.current) return;
-      try {
-        window.google.accounts.id.initialize({
-          client_id: clientId,
-          callback: (r: any) => cb.current(r.credential),
-          auto_select: false,
-        });
-        window.google.accounts.id.renderButton(ref.current, { locale: "ja", width: 300 });
-      } catch {
-        setBad(true);
-      }
-    };
-    if (window.google) render();
-    else {
-      const s = document.createElement("script");
-      s.src = "https://accounts.google.com/gsi/client";
-      s.async = true;
-      s.onload = render;
-      s.onerror = () => setBad(true);
-      document.head.appendChild(s);
-      return () => s.remove();
-    }
-  }, [clientId]);
-  return clientId ? (
-    <>
-      <div className="google" ref={ref} />
-      {bad && <p className="micro muted">Googleに接続できません。メールアドレスをご利用ください。</p>}
-    </>
-  ) : null;
-}
-export function Account({ session, enter, path }: PublicProps & { path: string }) {
-  const signup = path.startsWith("/register"),
-    reset = path === "/reset";
-  const [terms, setTerms] = useState(false),
-    [agree, setAgree] = useState(false),
-    [join, setJoin] = useState(false),
-    [reveal, setReveal] = useState(false);
-  const { error, working, run } = useWork(),
-    ref = useRef<HTMLFormElement>(null);
-  const [done, setDone] = useState("");
-  const tier = Number(path.split("/")[2] || 0);
-  const plan = tiers[tier] || tiers[0];
-  const send = (google?: string) =>
-    run(async () => {
-      const data = Object.fromEntries(new FormData(ref.current!));
-      if (signup && !agree) throw Error("検証版の利用規約を確認して同意してください。");
-      if (signup && !(join ? data.code : data.station))
-        throw Error(join ? "事業所の参加コードを入力してください。" : "事業所名を入力してください。");
-      if (reset) {
-        await rpc("/auth/recover", data);
-        setDone("パスワードを更新しました。新しいパスワードでログインしてください。");
-        return;
-      }
-      await enter(signup ? "register" : "login", {
-        ...data,
-        agree,
-        join,
-        google,
-        tier: tiers.indexOf(plan),
-        cycle: path.endsWith("year") ? "年払い" : "月払い",
-      });
-    });
-  return (
-    <main className="account-page">
-      <div className="account-container">
-        <Wordmark />
-        <div className="account-box">
-          <h1>{signup ? "無料で始める" : reset ? "パスワードの再設定" : "ログイン"}</h1>
-          {signup && <p className="micro muted">検証用のアカウントです。架空の情報でお試しください。</p>}
-          {done ? (
-            <div className="stack">
-              <Message text={done} />
-              <a href="#/login" className="btn primary">
-                ログインへ
-              </a>
-            </div>
-          ) : (
-            <form
-              className="stack"
-              ref={ref}
-              onSubmit={(e) => {
-                e.preventDefault();
-                send();
-              }}
-            >
-              {signup && (
-                <>
-                  <div className="tabs full">
-                    {["事業所を作成", "事業所に参加"].map((v, i) => (
-                      <button
-                        type="button"
-                        key={i}
-                        className={join === !!i ? "on" : ""}
-                        onClick={() => setJoin(!!i)}
-                      >
-                        {v}
-                      </button>
-                    ))}
-                  </div>
-                  {join ? (
-                    <F title="参加コード" req>
-                      <input
-                        key="code"
-                        required
-                        name="code"
-                        placeholder="管理者が発行したコード"
-                        autoComplete="off"
-                        maxLength={40}
-                      />
-                    </F>
-                  ) : (
-                    <F title="事業所名" req hint={plan.name + "プラン ・ 検証中は請求なし"}>
-                      <input
-                        key="station"
-                        required
-                        name="station"
-                        placeholder="例：青葉訪問看護ステーション"
-                        maxLength={100}
-                      />
-                    </F>
-                  )}
-                  {!join && plan.monthly > 0 && !path.endsWith("year") && (
-                    <details className="plain-details">
-                      <summary>営業特典コードをお持ちの方</summary>
-                      <F
-                        title="営業特典コード"
-                        hint="検証用：TRIAL3（3か月）、TRIAL6（6か月）。特典終了後は閲覧のみになります。"
-                      >
-                        <input name="promo" maxLength={16} autoComplete="off" />
-                      </F>
-                    </details>
-                  )}
-                  <F title="お名前" req>
-                    <input
-                      name="name"
-                      required
-                      placeholder="例：青葉 みどり"
-                      maxLength={70}
-                      autoComplete="off"
-                    />
-                  </F>
-                </>
-              )}
-              <F title="メールアドレス" req={signup}>
-                <input
-                  type="email"
-                  name="email"
-                  placeholder="name@example.com"
-                  required
-                  autoComplete="username"
-                  maxLength={180}
-                />
-              </F>
-              {reset && (
-                <F title="アカウントの復旧コード" hint="ログイン後の「設定」から発行できるコードです。">
-                  <input name="recovery" required autoComplete="off" />
-                </F>
-              )}
-              <F title={reset ? "新しいパスワード" : "パスワード"} req={signup}>
-                <div className="show-pass">
-                  <input
-                    type={reveal ? "text" : "password"}
-                    required
-                    minLength={8}
-                    maxLength={128}
-                    placeholder={signup || reset ? "8文字以上" : "パスワードを入力"}
-                    name="password"
-                    autoComplete={signup || reset ? "new-password" : "current-password"}
-                  />
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    aria-label={reveal ? "パスワードを隠す" : "パスワードを表示"}
-                    onClick={() => setReveal(!reveal)}
-                  >
-                    {reveal ? <EyeOff size={18} /> : <Eye size={18} />}
-                  </button>
-                </div>
-              </F>
-              {signup ? (
-                <div className="accept">
-                  <input
-                    id="agree"
-                    type="checkbox"
-                    required
-                    checked={agree}
-                    onChange={(e) => setAgree(e.target.checked)}
-                  />
-                  <div>
-                    <button type="button" className="link" onClick={() => setTerms(true)}>
-                      検証版の利用規約
-                    </button>
-                    <label htmlFor="agree">に同意し、実在の患者情報を入力しません。</label>
-                  </div>
-                </div>
-              ) : (
-                !reset && (
-                  <a className="link align-end micro" href="#/reset">
-                    パスワードを忘れた方
-                  </a>
-                )
-              )}
-              <Message bad text={error} />
-              <button className="btn primary" disabled={working}>
-                {working ? <Spinner /> : signup ? <UserRoundPlus size={17} /> : <LockKeyhole size={16} />}
-                {signup
-                  ? join
-                    ? "登録して事業所に参加"
-                    : "登録して事業所を作成"
-                  : reset
-                    ? "パスワードを再設定"
-                    : "ログイン"}
-              </button>
-              {!reset && <GoogleSign clientId={session.googleId} callback={send} />}
-              <a className="link center" href={signup || reset ? "#/login" : "#/register"}>
-                {signup ? "すでに登録済みの方はログイン" : reset ? "ログインに戻る" : "初めての方は新規登録"}
-              </a>
-            </form>
-          )}
-          {!reset && (
-            <div className="account-demo">
-              <button className="link" disabled={working} onClick={() => run(() => enter("demo"))}>
-                <CirclePlay size={18} />
-                登録せずにデモを試す
-              </button>
-            </div>
-          )}
-        </div>
-        <a className="back-home" href="#/">
-          <ArrowLeft size={16} />
-          トップページに戻る
-        </a>
-      </div>
-      {terms && <Policy close={() => setTerms(false)} />}
-    </main>
   );
 }

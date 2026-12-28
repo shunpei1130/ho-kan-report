@@ -13,8 +13,7 @@
   --line: rgba(27, 61, 79, 0.15);
   --subtle: #f6f9f9;
   --red: #b33535;
-  --display:
-    "Manrope Variable", "Noto Sans JP Variable", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  --display: "Manrope Variable", "Noto Sans JP Variable", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
   font: 14px/1.65 var(--display);
   color: var(--color);
   background: white;
@@ -75,6 +74,13 @@ button,
 a,
 small {
   overflow-wrap: anywhere;
+}
+/* Japanese lines break between phrases where the browser supports it. */
+body {
+  word-break: auto-phrase;
+}
+textarea {
+  word-break: normal;
 }
 button,
 input,
@@ -337,6 +343,9 @@ textarea:disabled {
 .field small {
   color: var(--muted);
 }
+.field small.danger {
+  color: var(--red);
+}
 .center {
   text-align: center;
 }
@@ -389,6 +398,7 @@ textarea:disabled {
 }
 .reading {
   gap: 8px;
+  word-break: normal;
 }
 .reading p {
   line-height: 1.9;
@@ -427,18 +437,6 @@ textarea:disabled {
   vertical-align: 1px;
   color: #b04834;
   margin-left: 6px;
-}
-.era-row {
-  display: flex;
-  gap: 3px;
-}
-.era-row > select {
-  width: 74px;
-  flex-shrink: 0;
-  padding: 6px 4px;
-}
-.era-row > input {
-  padding: 6px !important;
 }
 .spin {
   animation: spin 1s linear infinite;
@@ -625,13 +623,6 @@ textarea:disabled {
   .btn {
     padding-inline: 13px;
     min-height: 41px;
-  }
-  .form-buttons {
-    gap: 7px;
-  }
-  .form-buttons .btn {
-    padding-inline: 11px;
-    font-size: 13px;
   }
   .field .label {
     font-size: 13px;

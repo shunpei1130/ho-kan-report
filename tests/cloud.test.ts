@@ -1,83 +1,91 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { BlobPreconditionFailedError } from "@vercel/blob";
+import type { State } from "../shared/schema";
+import { serve } from "./browser";
 
-test("クラウド版：暗号化保存、再読込、同時更新、原本・PDF出力と日本語OCR", async (t) => {
+test("クラウド版：暗号化して保存し、同時更新をやり直し、改ざんと権限のない要求を拒む", async (t) => {
   process.env.VERCEL = "1";
   process.env.SHIORI_MASTER_KEY = randomBytes(32).toString("hex");
   process.env.BLOB_READ_WRITE_TOKEN = "test-only";
+  process.env.CRON_SECRET = "test-cron";
   const { makeHandler } = await import("../server/cloud");
-  let row: { bytes: Buffer; etag: string } | null = null;
-  let conflict = false;
+  let row: { bytes: Buffer; etag: string } | null = null,
+    conflicts = 0,
+    writes = 0;
   const storage = {
     async read() {
-      return row;
+      return row && { ...row };
     },
     async write(bytes: Buffer, etag?: string) {
-      if (conflict || etag !== row?.etag) throw new BlobPreconditionFailedError();
-      assert.ok(!bytes.includes("SQLite format"));
+      if (conflicts > 0 || etag !== row?.etag) {
+        conflicts--;
+        throw new BlobPreconditionFailedError();
+      }
+      // Neither the database format nor a name may be readable in the stored file.
+      assert.ok(!bytes.includes("SQLite format") && !bytes.includes("佐藤"));
       row = { bytes, etag: randomBytes(12).toString("hex") };
+      writes++;
     },
   };
-  const server = createServer(makeHandler(storage));
-  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-  t.after(() => server.close());
-  const addr = server.address();
-  assert.ok(addr && typeof addr === "object");
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "X-Shiori-App": "desk",
-    "X-Shiori-Tab": randomBytes(20).toString("hex"),
-  };
-  const send = (path: string, body?: object) =>
-    fetch("http://127.0.0.1:" + addr.port + "/api/" + path, {
-      method: body ? "POST" : "GET",
-      headers,
-      body: JSON.stringify(body),
-    });
-  async function json(path: string, body?: object) {
-    const r = await send(path, body);
-    const data = await r.json();
-    assert.equal(r.status, 200, path + ": " + (data.message || ""));
-    return data;
-  }
-  assert.equal((await send("cron")).status, 403);
-  const session = await json("index?shioriRoute=auth%2Fdemo", {});
-  headers["X-Shiori-Proof"] = session.proof;
-  const state = await json("state");
-  assert.equal(state.patients.length, 8);
-  const original = state.orders.flatMap((x: any) => x.files)[0];
-  for (const payload of [
-    { type: "original", id: original.id },
-    ...state.letters.slice(0, 2).map((x: any) => ({ type: "pdf", id: x.id })),
+  const open = await serve(t, makeHandler(storage)),
+    desk = open();
+  assert.deepEqual(await desk.json("health"), { configured: true });
+  assert.equal((await desk.send("cron")).status, 403);
+  const cron = { Authorization: "Bearer test-cron", "X-Shiori-App": "" };
+  assert.equal((await desk.send("state", undefined, { "X-Shiori-App": "" })).status, 403);
+
+  // The hosting rewrite passes the original route as a parameter.
+  const started = await desk.send("index?shioriRoute=auth%2Fdemo", {});
+  assert.match(started.headers.get("Set-Cookie")!, /^shiori_session=.*HttpOnly; Secure; SameSite=Lax/);
+  const s = (await desk.json("state")) as State;
+  assert.equal(s.patients.length, 8);
+  assert.equal(writes, 1);
+  assert.equal((await desk.send("index?shioriRoute=..%2Fstate")).status, 400);
+
+  for (const [type, id] of [
+    ["original", s.orders.flatMap((o) => o.files)[0].id],
+    ["letter", s.requests[0].id],
   ]) {
-    const r = await send("ticket", payload);
-    assert.equal(r.status, 200);
-    assert.match(r.headers.get("content-disposition")!, /shiori-.*\.pdf/);
-    assert.equal(
-      Buffer.from(await r.arrayBuffer())
-        .subarray(0, 5)
-        .toString(),
-      "%PDF-",
-    );
+    const r = await desk.send("ticket", { type, id });
+    assert.match(r.headers.get("Content-Disposition")!, /shiori-.*\.pdf/);
+    assert.equal(Buffer.from(await r.arrayBuffer()).toString("ascii", 0, 5), "%PDF-");
   }
-  const sample = await json("sample", { mode: "order" });
-  const read = await json("scan", { mode: "order", files: [sample] });
-  assert.match(read.transcript, /若葉/);
-  const image = await json("preview", { upload: sample, page: 1 });
-  const ocr = await json("scan", {
-    mode: "order",
-    files: [{ name: "scan.jpg", data: image.src.split(",")[1] }],
+  const sample = await desk.json("sample", { mode: "order" });
+  assert.equal((await desk.json("scan", { mode: "order", files: [sample] })).last, "若葉");
+  const image = await desk.json("preview", { upload: sample, page: 1 });
+  const files = [{ name: "scan.jpg", data: image.src.split(",")[1] }];
+  const read = await desk.json("scan", { mode: "order", files });
+  assert.equal(read.method, "日本語AI-OCR");
+  assert.equal((await desk.json("state")).usage.ocr, 2);
+
+  // A save that meets another one is repeated from the newest data.
+  const { revision } = (await desk.json("state")) as State;
+  const status = (value: string) => ({
+    action: "patient.status",
+    data: { id: s.patients[0].id, status: value },
+    revision,
   });
-  assert.equal(ocr.method, "日本語AI-OCR");
-  assert.match(ocr.transcript, /患者|指示|氏名/);
-  conflict = true;
-  assert.equal((await send("auth/logout", {})).status, 409);
-  assert.equal((await json("state")).patients.length, 8);
-  const saved = await storage.read();
-  assert.ok(saved);
-  saved.bytes[32] ^= 1;
-  assert.equal((await send("state")).status, 503);
+  conflicts = 2;
+  const saved = await desk.json("action", status("入院中"));
+  assert.equal(saved.state.patients[0].status, "入院中");
+  assert.match(await desk.refused(409, "action", status("終了")), /更新されました/);
+
+  // If it cannot be saved, nothing prepared for the reply may leave, cookies included.
+  conflicts = 5;
+  const failed = await desk.send("auth/logout", {});
+  assert.equal(failed.status, 409);
+  assert.deepEqual(failed.headers.getSetCookie(), []);
+  assert.equal((await desk.json("state")).patients[0].status, "入院中");
+
+  // Two people saving at the same moment are both kept.
+  const others = [open(), open(), open()];
+  await Promise.all(others.map((x) => x.json("auth/demo", {})));
+  const stations = await Promise.all(others.map(async (x) => ((await x.json("state")) as State).station));
+  assert.equal(new Set([...stations, s.station]).size, 4);
+
+  assert.deepEqual(await (await desk.send("cron", undefined, cron)).json(), { ok: true, removed: 0 });
+  row!.bytes[32] ^= 1;
+  assert.equal((await desk.send("state")).status, 503);
 });

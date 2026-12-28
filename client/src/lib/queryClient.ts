@@ -1,57 +1,32 @@
-import { QueryClient, type QueryFunction } from "@tanstack/react-query";
-declare global {
-  interface Window {
-    __API_BASE__: string;
+import { QueryClient } from "@tanstack/react-query";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status = 0,
+  ) {
+    super(message);
   }
 }
-function base() {
-  if (import.meta.env.VITE_CLOUD === "1") return "";
-  const value = window.__API_BASE__ || "";
-  if (!value || value.startsWith("__")) {
-    if (["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)) return "";
-    throw new Error("サーバーの接続先が未設定です。非公開プレビューを開き直してください。");
-  }
-  return value.replace(/\/+$/, "");
-}
-// The private host supplies its own visitor scope. This per-tab nonce is only
-// used when that header is absent, e.g. a local development build. It contains
-// no account data. Never put a password, document, or session proof in a URL.
-function tabScope() {
-  const fresh = () =>
-    Array.from(crypto.getRandomValues(new Uint8Array(20)), (x) => x.toString(16).padStart(2, "0")).join("");
-  let t = fresh();
-  try {
-    if (/^[a-f0-9]{40}$/.test(history.state?.shioriTab)) t = history.state.shioriTab;
-  } catch {}
-  const persist = () => {
-    try {
-      history.replaceState({ ...history.state, shioriTab: t }, "");
-    } catch {}
+// Tell the app when the server no longer accepts the session.
+let expired = () => {};
+export function onExpired(run: () => void) {
+  expired = run;
+  return () => {
+    expired = () => {};
   };
-  persist();
-  window.addEventListener("hashchange", persist);
-  return t;
 }
-const tab = tabScope();
-let proof = "";
-export const setProof = (v: string) => {
-  proof = v;
-};
-export async function apiRequest(
-  method: string,
-  url: string,
-  data?: unknown,
-  signal?: AbortSignal,
-): Promise<Response> {
-  const headers: Record<string, string> = { "X-Shiori-App": "desk", "X-Shiori-Tab": tab };
-  if (proof) headers["X-Shiori-Proof"] = proof;
-  if (data !== undefined) headers["Content-Type"] = "application/json";
+// The session is an HttpOnly cookie. The custom header tells the server that the
+// request was made by this app rather than by a form or link on another site.
+export async function request(path: string, data?: unknown, signal?: AbortSignal) {
   let answer: Response;
-  const target = base() + url;
   try {
-    answer = await fetch(target, {
-      method,
-      headers,
+    answer = await fetch("/api" + path, {
+      method: data === undefined ? "GET" : "POST",
+      headers: {
+        "X-Shiori-App": "desk",
+        ...(data === undefined ? {} : { "Content-Type": "application/json" }),
+      },
       credentials: "same-origin",
       cache: "no-store",
       body: data === undefined ? undefined : JSON.stringify(data),
@@ -59,60 +34,45 @@ export async function apiRequest(
     });
   } catch (e) {
     if (signal?.aborted) throw e;
-    throw Error("通信できませんでした。接続を確認して、もう一度お試しください。");
+    throw new ApiError("通信できませんでした。接続を確認して、もう一度お試しください。");
   }
-  if (!answer.ok) {
-    const r = await answer.json().catch(() => ({}));
-    throw Error(r.message || "サーバーから応答がありません。しばらくしてから再度お試しください。");
-  }
-  if (url !== "/api/ticket" && !answer.headers.get("content-type")?.includes("application/json"))
-    throw Error("アプリの接続先を確認できません。プレビューを再読み込みしてください。");
-  return answer;
+  if (answer.ok) return answer;
+  const { message } = await answer.json().catch(() => ({ message: "" }));
+  if (answer.status === 401 && !/^\/(auth|operator)/.test(path)) expired();
+  throw new ApiError(
+    message ||
+      (answer.status === 413
+        ? "ファイルの合計容量が大きすぎます。分けて追加してください。"
+        : "サーバーから応答がありません。しばらくしてからもう一度お試しください。"),
+    answer.status,
+  );
 }
-export const rpc = async (path: string, data: unknown = {}): Promise<any> =>
-  (await apiRequest("POST", "/api" + path, data)).json();
-export async function ticketDownload(type: string, id?: string, extra?: any) {
-  if (import.meta.env.VITE_CLOUD === "1") {
-    const response = await apiRequest("POST", "/api/ticket", { type, id, ...extra });
-    const filename = response.headers
-      .get("Content-Disposition")
-      ?.match(/filename="(shiori-[a-z0-9-]+\.[a-z]+)"/)?.[1];
-    if (!filename) throw Error("ファイルを用意できませんでした。");
-    const a = document.createElement("a");
-    a.download = filename;
-    a.href = URL.createObjectURL(await response.blob());
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    return;
-  }
-  const r = await rpc("/ticket", { type, id, ...extra });
+export const rpc = async <T = any>(path: string, data: unknown = {}): Promise<T> => (await request(path, data)).json();
+export function saveText(name: string, text: string, type = "text/plain") {
+  saveBlob(name, new Blob([text], { type }));
+}
+function saveBlob(name: string, blob: Blob) {
   const a = document.createElement("a");
-  if (!/^\/api\/file\/[a-f0-9]+$/.test(r.path)) throw Error("ファイルを用意できませんでした。");
-  a.href = base() + r.path;
-  a.rel = "noopener noreferrer";
-  a.referrerPolicy = "no-referrer";
-  a.hidden = true;
-  if (r.filename) a.download = r.filename;
+  a.download = name;
+  a.href = URL.createObjectURL(blob);
   document.body.appendChild(a);
   a.click();
   a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-export const getQueryFn: <T>(options: { on401: "returnNull" | "throw" }) => QueryFunction<T> =
-  ({ on401 }) =>
-  async ({ queryKey, signal }) => {
-    const answer = await apiRequest("GET", queryKey.join("/"), undefined, signal);
-    return await answer.json();
-  };
+export async function downloadFile(type: string, extra: object = {}) {
+  const answer = await request("/ticket", { type, ...extra });
+  const name = answer.headers.get("Content-Disposition")?.match(/filename="(shiori-[a-z0-9-]+\.[a-z]+)"/)?.[1];
+  if (!name) throw new ApiError("ファイルを用意できませんでした。");
+  saveBlob(name, await answer.blob());
+}
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      queryFn: getQueryFn({ on401: "throw" }),
+      queryFn: async ({ queryKey, signal }) => (await request(String(queryKey[0]), undefined, signal)).json(),
       retry: false,
       staleTime: 0,
       refetchOnWindowFocus: false,
-      refetchInterval: false,
     },
     mutations: { retry: false },
   },

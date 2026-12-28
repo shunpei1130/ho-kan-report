@@ -1,94 +1,91 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import express from "express";
-import type { Start, State } from "../shared/schema";
+import { unzipSync, strFromU8 } from "fflate";
+import type { State } from "../shared/schema";
+import { serve } from "./browser";
 
-test("実際の出力経路で連絡書、FAX、原本、CSV、控えの拡張子と内容が一致する", async (t) => {
+test("依頼文、原本、CSV、バックアップ、ログを、内容に合う名前と形式で出力する", async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "shiori-downloads-"));
   process.env.SHIORI_DATA_DIR = temp;
-  process.env.SHIORI_ENABLE_MAIL = "0";
   t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const { app, errors } = await import("../server/app");
   const { registerRoutes } = await import("../server/routes");
-  const app = express();
-  app.use(express.json());
-  const http = createServer(app);
-  await registerRoutes(http, app);
-  await new Promise<void>((ok, fail) => {
-    http.once("error", fail);
-    http.listen(0, "127.0.0.1", () => ok());
-  });
-  t.after(() => new Promise<void>((ok) => http.close(() => ok())));
-  const address = http.address();
-  assert.ok(address && typeof address !== "string");
-  const host = "http://127.0.0.1:" + address.port;
-  const headers: Record<string, string> = {
-    "X-Shiori-App": "desk",
-    "X-Visitor-Id": "synthetic-preview",
-    "Content-Type": "application/json",
-  };
-  const call = async (path: string, body?: object) => {
-    const r = await fetch(host + "/api/" + path, {
-      headers,
-      method: body ? "POST" : "GET",
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    assert.equal(r.status, 200, path);
-    return r.json();
-  };
-  const session = (await call("auth/demo", {})) as Start;
-  assert.ok(session.proof);
-  headers["X-Shiori-Proof"] = session.proof;
-  const s = (await call("state")) as State;
-  const original = s.orders.flatMap((o) => o.files)[0];
-  const exportFile = async (payload: object, naming: RegExp, mime: string) => {
-    const { path, filename } = await call("ticket", payload);
-    assert.match(filename, naming);
-    assert.match(path, /^\/api\/file\/[0-9a-f]+$/);
-    const res = await fetch(host + path, { headers: { "X-Visitor-Id": headers["X-Visitor-Id"] } });
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("Content-Disposition"), 'attachment; filename="' + filename + '"');
-    assert.equal(res.headers.get("Content-Type")?.split(";")[0], mime);
-    const bytes = Buffer.from(await res.arrayBuffer());
+  registerRoutes(app);
+  app.use(errors);
+  const open = await serve(t, app),
+    desk = open();
+  await desk.json("auth/demo", {});
+  const s = (await desk.json("state")) as State;
+  async function save(payload: object, naming: RegExp, mime: string) {
+    const r = await desk.send("ticket", payload);
+    assert.equal(r.status, 200, JSON.stringify(payload));
+    const [, name] = r.headers.get("Content-Disposition")!.match(/^attachment; filename="(.+)"$/)!;
+    assert.match(name, naming);
+    assert.equal(r.headers.get("Content-Type")!.split(";")[0], mime);
+    assert.match(r.headers.get("Cache-Control")!, /no-store/);
+    const bytes = Buffer.from(await r.arrayBuffer());
     assert.ok(bytes.length);
-    assert.equal(Number(res.headers.get("Content-Length")), bytes.length);
     return bytes;
-  };
-  for (const style of ["連絡書", "FAX送付状"]) {
-    const record = s.letters.find((x) => x.style === style)!;
-    const bytes = await exportFile(
-      { type: "pdf", id: record.id },
-      style === "連絡書"
-        ? /^shiori-letter-\d{4}-\d\d-\d\d-[a-f0-9]{8}\.pdf$/
-        : /^shiori-fax-\d{4}-\d\d-\d\d-[a-f0-9]{8}\.pdf$/,
+  }
+  const day = "\\d{4}-\\d\\d-\\d\\d";
+  const csv = async (payload: object, name: string) =>
+    (await save(payload, RegExp(`^shiori-${name}\\.csv$`), "text/csv")).toString();
+
+  for (const r of s.requests.slice(0, 2)) {
+    const pdf = await save(
+      { type: "letter", id: r.id },
+      RegExp(`^shiori-letter-${day}-[a-f0-9]{8}\\.pdf$`),
       "application/pdf",
     );
-    assert.equal(bytes.toString("ascii", 0, 5), "%PDF-");
+    assert.equal(pdf.toString("ascii", 0, 5), "%PDF-");
   }
-  const source = await exportFile(
+  const original = s.orders.flatMap((o) => o.files)[0];
+  const source = await save(
     { type: "original", id: original.id },
     /^shiori-original-[a-f0-9]{8}\.pdf$/,
     "application/pdf",
   );
   assert.equal(source.length, original.size);
-  assert.equal(source.toString("ascii", 0, 5), "%PDF-");
-  const people = await exportFile(
-    { type: "patients", ids: [s.patients[0].id] },
-    /^shiori-patients-\d{4}-\d\d-\d\d\.csv$/,
-    "text/csv",
+
+  const [first, second] = s.patients;
+  const chosen = await csv({ type: "patients", ids: [first.id] }, "patients-" + day);
+  assert.ok(chosen.startsWith("\ufeff"));
+  assert.ok(chosen.includes(first.last) && !chosen.includes(second.last));
+  assert.equal((await csv({ type: "orders" }, "instructions-" + day)).trim().split("\r\n").length, s.orders.length + 1);
+  assert.match(await csv({ type: "templates" }, "templates-" + day), /標準テンプレート/);
+  for (const kind of ["patients", "orders", "templates"])
+    assert.match(await csv({ type: "sample", kind }, kind + "-sample"), /若葉|サンプル/);
+
+  const zip = unzipSync(await save({ type: "csv" }, RegExp(`^shiori-csv-${day}\\.zip$`), "application/zip"));
+  assert.deepEqual(
+    Object.keys(zip).map((name) => name.replace(/-\d{4}.*/, "")),
+    ["shiori-patients", "shiori-instructions"],
   );
-  assert.ok(people.toString().includes(s.patients[0].name));
-  assert.ok(!people.toString().includes(s.patients[1].name));
-  const sample = await exportFile({ type: "sampleCSV" }, /^shiori-patients-sample\.csv$/, "text/csv");
-  assert.ok(sample.toString().includes("若葉"));
-  await exportFile({ type: "logs" }, /^shiori-activity-\d{4}-\d\d-\d\d\.csv$/, "text/csv");
-  const records = await exportFile(
-    { type: "backup" },
-    /^shiori-records-\d{4}-\d\d-\d\d\.json$/,
-    "application/json",
+  assert.ok(strFromU8(Object.values(zip)[0]).includes(second.last));
+  const backup = JSON.parse(
+    (await save({ type: "backup" }, RegExp(`^shiori-backup-${day}\\.json$`), "application/json")).toString(),
   );
-  assert.equal(JSON.parse(records.toString()).letters.length, s.letters.length);
+  assert.equal(backup.requests.length, s.requests.length);
+  assert.ok(!JSON.stringify(backup).includes(s.code));
+
+  // Every download of the practice's own data is recorded: two letters, one original, three CSV files, and
+  // the two backups, which also appear in their own history. The blank samples are not.
+  const after = (await desk.json("state")) as State;
+  assert.deepEqual(
+    after.backups.map((b) => b.kind),
+    ["JSONバックアップ", "CSVエクスポート"],
+  );
+  const log = await csv({ type: "audit", query: { action: "出力" } }, "audit-log-" + day);
+  assert.equal(log.trim().split("\r\n").length, 1 + 8);
+  assert.match(await csv({ type: "consent" }, "consent-log-" + day), /バージョン/);
+
+  // Another browser cannot reach these files.
+  const other = open();
+  await other.refused(401, "ticket", { type: "backup" });
+  await other.json("auth/demo", {});
+  await other.refused(404, "ticket", { type: "original", id: original.id });
+  await other.refused(404, "ticket", { type: "letter", id: s.requests[0].id });
 });

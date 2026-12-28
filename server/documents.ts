@@ -5,74 +5,55 @@ import { createWorker, OEM, type Worker } from "tesseract.js";
 import type { PDFiumLibrary } from "@hyzyla/pdfium/inline";
 import { requireIt } from "./storage";
 
-async function render(d: Record<string, string>) {
+export type Paper = {
+  heading: string;
+  right?: string[];
+  to?: string;
+  from?: string[];
+  fields: string[][];
+  title?: string;
+  body?: string;
+};
+export type Work =
+  | { op: "render"; paper: Paper }
+  | { op: "check" | "scan"; data: string[] }
+  | { op: "preview"; data: string; page: number; thumb: boolean };
+
+async function render(d: Paper) {
   const font = join(
     process.cwd(),
     "node_modules/@expo-google-fonts/zen-kaku-gothic-new/400Regular/ZenKakuGothicNew_400Regular.ttf",
   );
-  const pdf = new PDFDocument({ size: "A4", margin: 50, font, info: { Title: "訪看しおり" } });
+  const pdf = new PDFDocument({ size: "A4", margin: 56, font, info: { Title: d.heading } });
   const chunks: Buffer[] = [];
   const done = new Promise<{ data: string }>((resolve, reject) => {
     pdf.on("data", (chunk) => chunks.push(chunk));
     pdf.on("error", reject);
     pdf.on("end", () => resolve({ data: Buffer.concat(chunks).toString("base64") }));
   });
-  const letter = d.kind === "letter",
-    fax = d.style === "FAX送付状",
-    patient = d.kind === "patient";
   function line(s: string, size = 11, align: "left" | "center" | "right" = "left") {
-    pdf.fontSize(size).text(s, { align, lineGap: 4, paragraphGap: 5 });
+    pdf.fontSize(size).text(s, { align, lineGap: 4, paragraphGap: 4 });
   }
-  pdf.fillColor("#32675D");
-  line("訪看しおり　／　架空データ・検証用", 10);
-  line(letter ? (fax ? "FAX送付状" : "連絡書") : patient ? "医療証 読み取り練習用" : d.label, 19, "center");
-  pdf.fillColor("#192F35");
-  if (letter) {
-    line(d.dateJP, 11, "right");
-    line(d.clinic + "　" + d.doctor + " 先生", 13);
-    if (fax) line("送信先 FAX：" + (d.fax || "未記入"));
-    line(
-      [d.from, d.address, "担当：" + d.owner, d.tel && "TEL：" + d.tel, d.senderFax && "FAX：" + d.senderFax]
-        .filter(Boolean)
-        .join("\n"),
-      10,
-      "right",
-    );
-    line("件名　" + d.subject, 14);
-    line(
-      "患者氏名　" +
-        d.patientName +
-        " 様\n生年月日　" +
-        (d.birthJP || "未記入") +
-        "\n指示書の種類　" +
-        d.label +
-        "\n希望する指示期間　" +
-        d.startJP +
-        " 〜 " +
-        d.endJP,
-    );
-    pdf.moveDown(0.6);
-    line(d.body);
-  } else {
-    if (!patient) line(d.form || "", 10, "right");
-    const fields = [
-      ["患者氏名", d.name],
-      ["フリガナ", d.kana],
-      ["生年月日", d.birth],
-      ["性別", d.sex],
-      ["患者住所", d.address],
-    ];
-    if (!patient)
-      fields.push(
-        ["主な疾患", d.disease],
-        ["医療機関名", d.clinic],
-        ["医師氏名", d.doctor],
-        ["指示日", d.issued],
-        ["指示期間", d.start + " 〜 " + d.end],
-      );
-    for (const [k, v] of fields) line(k + "：" + (v || ""), 12);
-    if (!patient) line("指示内容\n" + (d.raw || ""));
+  const gap = (n: number) => pdf.moveDown(n);
+  pdf.fillColor("#5b6b6f");
+  line("訪看しおり　検証版（架空データ専用）", 8.5);
+  gap(0.8);
+  pdf.fillColor("#14262b");
+  line(d.heading, 19, "center");
+  gap(0.6);
+  if (d.right?.length) line(d.right.join("\n"), 10.5, "right");
+  if (d.to) line(d.to, 13.5);
+  if (d.from?.length) {
+    gap(0.4);
+    line(d.from.join("\n"), 10, "right");
   }
+  if (d.to) gap(0.6);
+  for (const [k, v] of d.fields) line(k + "：" + v, 11.5);
+  if (d.title) {
+    gap(0.7);
+    line(d.title, 12.5);
+  }
+  if (d.body) line(d.body, 11.5);
   pdf.end();
   return done;
 }
@@ -116,8 +97,7 @@ async function headingMark(image: Buffer) {
     }
     const a = r - l,
       c = b - t;
-    if (a < w * 0.13 || a > w * 0.71 || c < h * 0.014 || c > h * 0.115 || a / c < 2.25 || a / c > 19)
-      continue;
+    if (a < w * 0.13 || a > w * 0.71 || c < h * 0.014 || c > h * 0.115 || a / c < 2.25 || a / c > 19) continue;
     let area = 0;
     for (let j = t; j <= b; j++) area += ys[j] - xs[j];
     if (area / (a * (c + 1)) > 0.53 && area / (a * (c + 1)) < 0.91) {
@@ -128,8 +108,8 @@ async function headingMark(image: Buffer) {
   return "";
 }
 
-export async function processDocument(msg: any) {
-  if (msg.op === "render") return render(msg.body);
+export async function processDocument(msg: Work) {
+  if (msg.op === "render") return render(msg.paper);
   const checks = [],
     pages = [];
   let lib: PDFiumLibrary | undefined, worker: Worker | undefined;
@@ -144,21 +124,15 @@ export async function processDocument(msg: any) {
         requireIt(n >= 1 && n <= 24, "PDFは1ファイル24ページまでです。");
         let type = "application/pdf";
         const image = () =>
-          sharp(bytes, { limitInputPixels: 32000000, failOn: "error" })
-            .rotate()
-            .flatten({ background: "#fff" });
+          sharp(bytes, { limitInputPixels: 32000000, failOn: "error" }).rotate().flatten({ background: "#fff" });
         if (!doc) {
           const m = await image().metadata();
-          requireIt(
-            ["jpeg", "png", "webp"].includes(m.format) && (m.pages ?? 1) === 1,
-            "画像形式を確認してください。",
-          );
+          requireIt(["jpeg", "png", "webp"].includes(m.format) && (m.pages ?? 1) === 1, "画像形式を確認してください。");
           type = "image/" + m.format;
           if (msg.op === "check") await image().resize(64).png().toBuffer();
         }
         checks.push({ type, pages: n });
-        if (msg.op === "scan")
-          requireIt(pages.length + n <= 10, "一度に読み取れるのは合計10ページまでです。");
+        if (msg.op === "scan") requireIt(pages.length + n <= 10, "一度に読み取れるのは合計10ページまでです。");
         if (msg.op === "preview") requireIt(msg.page >= 1 && msg.page <= n, "ページ番号を確認してください。");
         for (let i = 0; i < n; i++) {
           if (msg.op === "preview" && msg.page !== i + 1) continue;

@@ -1,30 +1,42 @@
 import Database from "better-sqlite3";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { eq, and, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, lt } from "drizzle-orm";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { randomBytes, createCipheriv, createDecipheriv, createHmac, scryptSync, timingSafeEqual } from "node:crypto";
 import {
-  randomBytes,
-  createCipheriv,
-  createDecipheriv,
-  createHmac,
-  scryptSync,
-  timingSafeEqual,
-} from "node:crypto";
-import {
-  users,
-  sessions,
-  stations,
-  originals,
-  helpdesk,
-  stamp,
+  audit,
+  branches,
+  consents,
   dateAt,
-  type Profile,
+  dateValid,
+  days,
+  helpdesk,
+  isAdmin,
+  memberships,
+  normalizeBook,
+  notices,
+  organizations,
+  originals,
+  policy,
+  readOnly,
+  sessions,
+  stamp,
+  stations,
+  usage,
+  users,
+  type AuditItem,
   type Book,
+  type ConsentItem,
+  type LogItem,
+  type LogPage,
+  type LogQuery,
+  type Member,
+  type Notice,
+  type Profile,
   type Role,
   type State,
-  type Member,
 } from "@shared/schema";
 
 export class Fail extends Error {
@@ -55,8 +67,7 @@ const local = cloud ? null : localKey();
 const master = local?.master ?? Buffer.from(process.env.SHIORI_MASTER_KEY || "", "hex");
 export const configured =
   master.length === 32 &&
-  (!cloud ||
-    (!!process.env.BLOB_READ_WRITE_TOKEN && /^[a-f0-9]{64}$/i.test(process.env.SHIORI_MASTER_KEY || "")));
+  (!cloud || (!!process.env.BLOB_READ_WRITE_TOKEN && /^[a-f0-9]{64}$/i.test(process.env.SHIORI_MASTER_KEY || "")));
 function connect(source: string | Buffer) {
   const sql = new Database(source);
   if (!cloud) sql.pragma("journal_mode = WAL");
@@ -68,9 +79,29 @@ function connect(source: string | Buffer) {
       "CREATE TABLE IF NOT EXISTS originals(id TEXT PRIMARY KEY, station TEXT NOT NULL REFERENCES stations(id),bytes BLOB NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS sessions(visitor TEXT PRIMARY KEY,user TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL,proof TEXT NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS helpdesk(id TEXT PRIMARY KEY,payload BLOB NOT NULL);" +
-      "CREATE INDEX IF NOT EXISTS members ON users(station);CREATE INDEX IF NOT EXISTS stored_files ON originals(station);",
+      "CREATE INDEX IF NOT EXISTS members ON users(station);CREATE INDEX IF NOT EXISTS stored_files ON originals(station);" +
+      "CREATE TABLE IF NOT EXISTS memberships(user TEXT NOT NULL REFERENCES users(id),station TEXT NOT NULL REFERENCES stations(id),role TEXT NOT NULL,enabled INTEGER NOT NULL,joined TEXT NOT NULL,PRIMARY KEY(user,station));" +
+      "CREATE TABLE IF NOT EXISTS organizations(id TEXT PRIMARY KEY,data BLOB NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS branches(station TEXT PRIMARY KEY REFERENCES stations(id),org TEXT NOT NULL REFERENCES organizations(id));" +
+      "CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,station TEXT NOT NULL,data BLOB NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS consents(id INTEGER PRIMARY KEY AUTOINCREMENT,station TEXT NOT NULL,data BLOB NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS notices(id TEXT PRIMARY KEY,data BLOB NOT NULL);" +
+      "CREATE INDEX IF NOT EXISTS station_members ON memberships(station);CREATE INDEX IF NOT EXISTS org_branches ON branches(org);" +
+      "CREATE INDEX IF NOT EXISTS audit_station ON audit(station);CREATE INDEX IF NOT EXISTS consent_station ON consents(station);",
   );
-  return { sql, db: drizzle(sql) };
+  // Additive upgrades for a database created by the previous version. They are safe to repeat,
+  // and in the cloud they are only written back together with the next real change.
+  if (!(sql.pragma("table_info(sessions)") as { name: string }[]).some((c) => c.name === "station"))
+    sql.exec("ALTER TABLE sessions ADD COLUMN station TEXT");
+  sql.exec(
+    "INSERT INTO memberships(user,station,role,enabled,joined) SELECT id,station," +
+      "CASE role WHEN '管理者' THEN '事業所管理者' WHEN '職員' THEN '看護師' ELSE role END,enabled,'' " +
+      "FROM users WHERE id NOT IN (SELECT user FROM memberships)",
+  );
+  return { sql, db: drizzle(sql), base: changes(sql) };
+}
+function changes(sql: Database.Database) {
+  return Number(sql.prepare("SELECT total_changes()").pluck().get());
 }
 const disk = local ? connect(local.dbpath) : null;
 const scope = new AsyncLocalStorage<ReturnType<typeof connect>>();
@@ -90,7 +121,7 @@ export async function withSnapshot<T>(
   const c = connect(bytes ? unlock(aad, bytes) : ":memory:");
   try {
     const result = await scope.run(c, run);
-    if (Number(c.sql.prepare("SELECT total_changes()").pluck().get()) > 0) {
+    if (changes(c.sql) > c.base) {
       const data = c.sql.serialize();
       if (data.length > 64 * 1024 * 1024) throw new Fail("検証用の保存容量を超えました。", 507);
       await save(lock(aad, data));
@@ -130,34 +161,78 @@ export const verifyPassword = (pw: string, encoded: string) => {
   const check = securePassword(pw, encoded.split(".")[0]);
   return check.length === encoded.length && timingSafeEqual(Buffer.from(check), Buffer.from(encoded));
 };
-export type Account = typeof users.$inferSelect;
+export type User = typeof users.$inferSelect;
 export type Org = typeof stations.$inferSelect;
 export type Person = Profile & { recoveryHash?: string };
-export const profile = (account: Account) => read<Person>("u/" + account.id, account.profile);
-export const book = (station: Org) => read<Book>("s/" + station.id, station.data);
-export const log = (b: Book, actor: string, event: string) => {
-  b.history.unshift({ actor, event, at: stamp() });
-  b.history = b.history.slice(0, 500);
-};
+// The person behind a request, together with the practice open in that browser.
+export type Actor = { id: string; name: string; station: string; role: Role; key: string };
+export const profile = (user: User) => read<Person>("u/" + user.id, user.profile);
+export const book = (station: Org) => normalizeBook(read("s/" + station.id, station.data));
 const cHash = (c: string) => lookup("code:" + c.replace(/[-\s]/g, "").toUpperCase());
 const loginKey = (email: string) => lookup("email:" + email.trim().toLowerCase());
-const decodeMember = (a: Account): Member => {
-  const p = profile(a);
+// The previous release only knows these three names and reads them from the users table.
+const oldRole = (role: Role) => (role === "事業所管理者" ? "管理者" : role === "閲覧のみ" ? role : "職員");
+const pageSize = 20;
+
+function fromHistory({ at, actor, event }: LogItem): AuditItem {
+  const pick = (rules: [RegExp, string][]) => rules.find(([r]) => r.test(event))?.[1] || "その他";
   return {
-    id: a.id,
-    name: p.name,
-    email: p.email,
-    consent: p.consent,
-    version: p.version,
-    method: p.method,
-    enabled: a.enabled,
-    role: a.role as Role,
+    at,
+    user: "",
+    name: actor,
+    action: pick([
+      [/ログイン/, "ログイン"],
+      [/一括/, "取り込み"],
+      [/出力|ダウンロード/, "出力"],
+      [/閲覧/, "閲覧"],
+      [/復元/, "復元"],
+      [/ごみ箱|削除/, "削除"],
+      [/登録|作成|追加|参加|発行/, "登録"],
+      [/更新|変更|編集|保存|終了/, "更新"],
+    ]),
+    target: pick([
+      [/テンプレート/, "テンプレート"],
+      [/依頼/, "依頼文"],
+      [/指示書|原本/, "指示書"],
+      [/患者|メモ/, "患者"],
+      [/プラン/, "プラン"],
+      [/職員|権限/, "スタッフ"],
+      [/事業所|参加コード|通知/, "事業所"],
+      [/ログイン|パスワード|表示名|復旧/, "アカウント"],
+    ]),
+    detail: event,
   };
-};
+}
+function paged<T extends { at: string; user: string; name: string }>(
+  all: T[],
+  q: LogQuery,
+  match: (row: T) => boolean,
+  size = pageSize,
+): LogPage<T> {
+  const users = new Map(all.map((r) => [r.user || r.name, r.name]));
+  const rows = all.filter(
+    (r) =>
+      match(r) &&
+      (!q.user || (r.user || r.name) === q.user) &&
+      (!q.from || r.at.slice(0, 10) >= q.from) &&
+      (!q.to || r.at.slice(0, 10) <= q.to),
+  );
+  const pages = Math.max(1, Math.ceil(rows.length / size)),
+    page = Math.min(q.page || 1, pages);
+  return {
+    rows: rows.slice((page - 1) * size, page * size),
+    count: rows.length,
+    pages,
+    page,
+    users: Array.from(users, ([id, name]) => ({ id, name })),
+  };
+}
+
 export const store = {
   atomic<T>(fn: () => T) {
     return connection().sql.transaction(fn).immediate() as T;
   },
+  // ---- Practices ----
   station(id: string) {
     return database().select().from(stations).where(eq(stations.id, id)).get();
   },
@@ -171,16 +246,15 @@ export const store = {
   demo(owner: string) {
     return database().select().from(stations).where(eq(stations.demoOwner, owner)).get();
   },
-  allOrgIds() {
-    return database().select({ id: stations.id }).from(stations).all();
-  },
-  addOrg(id: string, b: Book, owner?: string) {
+  addStation(id: string, b: Book, owner?: string) {
+    b.touched = dateAt();
     database()
       .insert(stations)
       .values({ id, version: 1, joinKey: cHash(b.code), data: seal("s/" + id, b), demoOwner: owner || null })
       .run();
   },
-  saveOrg(st: Org, b: Book, bump = true) {
+  saveStation(st: Org, b: Book, bump = true) {
+    b.touched = dateAt();
     const res = database()
       .update(stations)
       .set({ data: seal("s/" + st.id, b), joinKey: cHash(b.code), version: st.version + (bump ? 1 : 0) })
@@ -188,7 +262,8 @@ export const store = {
       .run();
     requireIt(res.changes === 1, "他の職員が変更しました。最新の状態に更新してからやり直してください。", 409);
   },
-  member(id: string) {
+  // ---- People ----
+  user(id: string) {
     return database().select().from(users).where(eq(users.id, id)).get();
   },
   byEmail(email: string) {
@@ -198,18 +273,104 @@ export const store = {
       .where(eq(users.login, loginKey(email)))
       .get();
   },
-  members(station: string) {
-    return database().select().from(users).where(eq(users.station, station)).all();
+  membership(user: string, station: string) {
+    return database()
+      .select()
+      .from(memberships)
+      .where(and(eq(memberships.user, user), eq(memberships.station, station)))
+      .get();
   },
-  addUser(station: string, p: Person, hash: string, role: Role, enabled = true) {
+  membershipsOf(user: string) {
+    return database().select().from(memberships).where(eq(memberships.user, user)).all();
+  },
+  openStations(user: string) {
+    return this.membershipsOf(user)
+      .filter((m) => m.enabled)
+      .flatMap((m) => {
+        const st = this.station(m.station);
+        const b = st && book(st);
+        return st && b && !b.closed ? [{ id: st.id, name: b.settings.name, role: m.role as Role }] : [];
+      });
+  },
+  members(station: string): Member[] {
+    const st = this.station(station);
+    const since = st ? book(st).createdAt : "";
+    return database()
+      .select()
+      .from(memberships)
+      .where(eq(memberships.station, station))
+      .all()
+      .map((m) => {
+        const p = profile(this.user(m.user)!);
+        const day = p.consent.slice(0, 10);
+        return {
+          id: m.user,
+          name: p.name,
+          email: p.email,
+          role: m.role as Role,
+          enabled: m.enabled,
+          joined: m.joined || (dateValid(day) ? day : since),
+        };
+      })
+      .sort((a, b) => a.joined.localeCompare(b.joined));
+  },
+  addUser(station: string, p: Person, hash: string, role: Role) {
     const id = uid();
     database()
       .insert(users)
-      .values({ id, station, login: loginKey(p.email), hash, profile: seal("u/" + id, p), role, enabled })
+      .values({
+        id,
+        station,
+        login: loginKey(p.email),
+        hash,
+        profile: seal("u/" + id, p),
+        role: oldRole(role),
+        enabled: true,
+      })
       .run();
-    return this.member(id)!;
+    database().insert(memberships).values({ user: id, station, role, enabled: true, joined: dateAt() }).run();
+    return this.user(id)!;
   },
-  update(id: string, changes: { profile?: Person; hash?: string; enabled?: boolean; role?: Role }) {
+  join(user: string, station: string, role: Role) {
+    database().insert(memberships).values({ user, station, role, enabled: true, joined: dateAt() }).run();
+  },
+  setMember(user: string, station: string, change: { role?: Role; enabled?: boolean }) {
+    database()
+      .update(memberships)
+      .set(change)
+      .where(and(eq(memberships.user, user), eq(memberships.station, station)))
+      .run();
+    const { role, ...rest } = change;
+    database()
+      .update(users)
+      .set({ ...rest, ...(role ? { role: oldRole(role) } : {}) })
+      .where(and(eq(users.id, user), eq(users.station, station)))
+      .run();
+  },
+  // An account without any practice is removed so the address can be registered again.
+  leave(user: string, station: string) {
+    database()
+      .delete(memberships)
+      .where(and(eq(memberships.user, user), eq(memberships.station, station)))
+      .run();
+    database()
+      .update(sessions)
+      .set({ station: null })
+      .where(and(eq(sessions.user, user), eq(sessions.station, station)))
+      .run();
+    const rest = this.membershipsOf(user);
+    if (!rest.length) {
+      database().delete(sessions).where(eq(sessions.user, user)).run();
+      database().delete(users).where(eq(users.id, user)).run();
+      return;
+    }
+    database()
+      .update(users)
+      .set({ station: rest[0].station, role: oldRole(rest[0].role as Role), enabled: rest[0].enabled })
+      .where(and(eq(users.id, user), eq(users.station, station)))
+      .run();
+  },
+  update(id: string, changes: { profile?: Person; hash?: string }) {
     const { profile: p, ...rest } = changes;
     database()
       .update(users)
@@ -217,27 +378,30 @@ export const store = {
       .where(eq(users.id, id))
       .run();
   },
-  login(visitor: string, account: Account) {
-    const exp = Date.now() + 12 * 3600 * 1000,
-      proof = lookup("proof:" + uid());
-    const row = { visitor, user: account.id, expires: exp, proof };
+  // ---- Sessions ----
+  login(key: string, user: string, station: string, hours = 12) {
+    const row = { visitor: key, user, station, expires: Date.now() + hours * 3600000, proof: uid() };
     database().delete(sessions).where(lt(sessions.expires, Date.now())).run();
     database().insert(sessions).values(row).onConflictDoUpdate({ target: sessions.visitor, set: row }).run();
-    return proof;
   },
-  session(visitor: string, proof?: string) {
-    const row = database().select().from(sessions).where(eq(sessions.visitor, visitor)).get();
-    if (!row || row.expires < Date.now() || (proof !== undefined && proof !== row.proof)) return;
-    const a = this.member(row.user);
-    if (!a?.enabled) return;
-    return { a, proof: row.proof };
+  session(key: string): Actor | undefined {
+    const row = database().select().from(sessions).where(eq(sessions.visitor, key)).get();
+    if (!row || row.expires < Date.now()) return;
+    const open = this.openStations(row.user);
+    const at = open.find((s) => s.id === row.station) || open[0];
+    if (!at) return;
+    return { id: row.user, name: profile(this.user(row.user)!).name, station: at.id, role: at.role, key };
   },
-  logout(visitor: string) {
-    database().delete(sessions).where(eq(sessions.visitor, visitor)).run();
+  enter(key: string, station: string) {
+    database().update(sessions).set({ station }).where(eq(sessions.visitor, key)).run();
+  },
+  logout(key: string) {
+    database().delete(sessions).where(eq(sessions.visitor, key)).run();
   },
   logoutUser(user: string) {
     database().delete(sessions).where(eq(sessions.user, user)).run();
   },
+  // ---- Originals ----
   putFile(station: string, id: string, body: Buffer) {
     database()
       .insert(originals)
@@ -253,16 +417,132 @@ export const store = {
     requireIt(f, "この原本を開けません。", 404);
     return unlock("f/" + station + "/" + id, f.bytes);
   },
+  fileIds(station: string) {
+    return new Set(
+      database()
+        .select({ id: originals.id })
+        .from(originals)
+        .where(eq(originals.station, station))
+        .all()
+        .map((f) => f.id),
+    );
+  },
   removeFile(station: string, id: string) {
     database()
       .delete(originals)
       .where(and(eq(originals.id, id), eq(originals.station, station)))
       .run();
   },
-  clearDemoFiles(station: string) {
+  clearDemo(station: string) {
     requireIt(this.station(station)?.demoOwner, "デモ事業所のみ操作できます。");
     database().delete(originals).where(eq(originals.station, station)).run();
+    database().delete(audit).where(eq(audit.station, station)).run();
   },
+  // A demo belongs to one browser. Once unused for a week it is removed to protect the shared
+  // storage limit. Registered practices are never removed here.
+  prune(now = Date.now()) {
+    const today = dateAt(now);
+    const groups = new Map<string, { ids: string[]; last: string }>();
+    for (const st of database().select().from(stations).all()) {
+      if (!st.demoOwner) continue;
+      const raw = read<Book>("s/" + st.id, st.data);
+      const last = raw.touched || raw.history?.[0]?.at?.slice(0, 10) || raw.createdAt || raw.planStart || today;
+      const group = st.demoOwner.split("/")[0],
+        prev = groups.get(group);
+      groups.set(group, {
+        ids: [...(prev?.ids || []), st.id],
+        last: prev && prev.last > last ? prev.last : last,
+      });
+    }
+    const stale = Array.from(groups.values())
+      .filter((g) => dateValid(g.last) && days(g.last, today) < -7)
+      .flatMap((g) => g.ids);
+    database().delete(sessions).where(lt(sessions.expires, now)).run();
+    if (!stale.length) return 0;
+    const people = database()
+      .select({ id: memberships.user })
+      .from(memberships)
+      .where(inArray(memberships.station, stale))
+      .all()
+      .map((m) => m.id);
+    if (people.length) database().delete(sessions).where(inArray(sessions.user, people)).run();
+    database().delete(memberships).where(inArray(memberships.station, stale)).run();
+    if (people.length) database().delete(users).where(inArray(users.id, people)).run();
+    for (const table of [originals, audit, consents, branches])
+      database().delete(table).where(inArray(table.station, stale)).run();
+    database().delete(stations).where(inArray(stations.id, stale)).run();
+    return stale.length;
+  },
+  // VACUUM alone does not count as a change, so mark one when space was actually returned.
+  compact() {
+    const { sql } = connection();
+    if (Number(sql.pragma("freelist_count", { simple: true })) < 64) return;
+    sql.exec("VACUUM");
+    sql.exec("UPDATE stations SET version = version WHERE id = (SELECT id FROM stations LIMIT 1)");
+  },
+  // ---- Audit and consent ----
+  log(station: string, who: Pick<Actor, "id" | "name">, action: string, target: string, detail: string) {
+    const item: AuditItem = { at: stamp(), user: who.id, name: who.name, action, target, detail };
+    database()
+      .insert(audit)
+      .values({ station, data: seal("a/" + station, item) })
+      .run();
+  },
+  audit(station: string, q: LogQuery, size?: number) {
+    const rows = database()
+      .select()
+      .from(audit)
+      .where(eq(audit.station, station))
+      .orderBy(desc(audit.id))
+      .all()
+      .map((r) => read<AuditItem>("a/" + station, r.data));
+    const earlier = book(this.station(station)!).history.map(fromHistory);
+    return paged(
+      [...rows, ...earlier],
+      q,
+      (r) => (!q.action || r.action === q.action) && (!q.target || r.target === q.target),
+      size,
+    );
+  },
+  agree(station: string, who: Pick<Actor, "id" | "name">, ip: string) {
+    for (const kind of ["利用規約", "プライバシーポリシー"]) {
+      const item: ConsentItem = { at: stamp(), user: who.id, name: who.name, kind, version: policy, ip };
+      database()
+        .insert(consents)
+        .values({ station, data: seal("g/" + station, item) })
+        .run();
+    }
+  },
+  consents(station: string, q: LogQuery, size?: number) {
+    const rows = database()
+      .select()
+      .from(consents)
+      .where(eq(consents.station, station))
+      .orderBy(desc(consents.id))
+      .all()
+      .map((r) => read<ConsentItem>("g/" + station, r.data));
+    // The previous version kept only the time and version in each profile, without an address.
+    const earlier = this.members(station)
+      .map((m) => ({ m, p: profile(this.user(m.id)!) }))
+      .filter(
+        ({ m, p }) => dateValid(p.consent.slice(0, 10)) && !rows.some((r) => r.user === m.id && r.at <= p.consent),
+      )
+      .map(({ m, p }) => ({
+        at: p.consent,
+        user: m.id,
+        name: m.name,
+        kind: "利用規約",
+        version: p.version,
+        ip: "",
+      }));
+    return paged(
+      [...rows, ...earlier].sort((a, b) => b.at.localeCompare(a.at)),
+      q,
+      (r) => !q.action || r.kind === q.action,
+      size,
+    );
+  },
+  // ---- Messages to and from the operator ----
   contact(input: object) {
     const id = uid();
     database()
@@ -271,34 +551,121 @@ export const store = {
       .run();
     return id.slice(0, 9).toUpperCase();
   },
-  state(id: string, mailReady: boolean): State {
-    const a = this.member(id);
-    requireIt(a && a.enabled, "ログインし直してください。", 401);
-    const st = this.station(a.station)!;
-    const b = book(st);
-    const me = decodeMember(a);
-    const admin = a.role === "管理者";
-    const members = this.members(st.id).map((m) => {
-      const p = decodeMember(m);
-      if (!admin && m.id !== id) return { ...p, email: "", consent: "", version: "" };
-      return p;
-    });
-    if (!admin) {
-      b.code = "";
-      b.history = [];
-      b.outbox = [];
-      b.settings.emails = [];
+  contacts() {
+    return database()
+      .select()
+      .from(helpdesk)
+      .all()
+      .map((r) => ({ ...read<Record<string, string>>("c/" + r.id, r.payload), id: r.id.slice(0, 9).toUpperCase() }))
+      .sort((a: any, b: any) => String(b.at).localeCompare(String(a.at)));
+  },
+  notices(): Notice[] {
+    return database()
+      .select()
+      .from(notices)
+      .all()
+      .map((r) => read<Notice>("n/" + r.id, r.data))
+      .sort((a, b) => b.at.localeCompare(a.at));
+  },
+  addNotice(title: string, body: string) {
+    const id = uid();
+    database()
+      .insert(notices)
+      .values({ id, data: seal("n/" + id, { id, at: stamp(), title, body }) })
+      .run();
+  },
+  removeNotice(id: string) {
+    database().delete(notices).where(eq(notices.id, id)).run();
+  },
+  // ---- Organization ----
+  // Practices created before this feature form an organization of their own until one is saved.
+  org(station: string) {
+    const link = database().select().from(branches).where(eq(branches.station, station)).get();
+    const row = link && database().select().from(organizations).where(eq(organizations.id, link.org)).get();
+    const own = book(this.station(station)!);
+    if (!row) return { id: station, name: own.settings.name, createdAt: own.createdAt, saved: false };
+    return { id: row.id, saved: true, ...read<{ name: string; createdAt: string }>("o/" + row.id, row.data) };
+  },
+  saveOrg(station: string, name?: string) {
+    const org = this.org(station);
+    const data = seal("o/" + org.id, { name: name || org.name, createdAt: org.createdAt });
+    if (org.saved) database().update(organizations).set({ data }).where(eq(organizations.id, org.id)).run();
+    else {
+      database().insert(organizations).values({ id: org.id, data }).run();
+      database().insert(branches).values({ station, org: org.id }).run();
     }
+    return org.id;
+  },
+  addBranch(org: string, station: string) {
+    database().insert(branches).values({ org, station }).run();
+  },
+  branches(station: string) {
+    const org = this.org(station);
+    if (!org.saved) return [station];
+    return database()
+      .select({ station: branches.station })
+      .from(branches)
+      .where(eq(branches.org, org.id))
+      .all()
+      .map((r) => r.station);
+  },
+  state(actor: Actor): State {
+    const st = this.station(actor.station);
+    const row = this.user(actor.id);
+    requireIt(st && row, "ログインし直してください。", 401);
+    const b = book(st),
+      p = profile(row),
+      admin = isAdmin(actor.role),
+      today = dateAt();
+    const members = this.members(st.id);
+    const mine = this.openStations(actor.id);
+    const { saved: _saved, ...org } = this.org(st.id);
     return {
-      ...b,
-      me,
-      org: st.id,
+      settings: b.settings,
+      code: admin ? b.code : "",
+      createdAt: b.createdAt,
+      patients: b.patients,
+      orders: b.orders,
+      kinds: b.kinds,
+      templates: b.templates,
+      requests: b.requests,
+      invites: admin ? b.invites.filter((i) => i.until >= today).map(({ key: _key, ...i }) => i) : [],
+      backups: admin ? b.backups : [],
+      trialEnd: b.trialEnd,
+      planStart: b.planStart,
+      cancelOn: b.cancelOn,
+      trialUntil: b.trialUntil,
+      trialRedeemed: b.trialRedeemed,
       revision: st.version,
-      seen: profile(a).seen || [],
-      members,
-      mailReady: !st.demoOwner && mailReady,
+      station: st.id,
+      me: { ...members.find((m) => m.id === actor.id)!, method: p.method, version: p.version },
+      members: members.map((m) => (admin || m.id === actor.id ? m : { ...m, email: "" })),
+      mine,
+      org: admin
+        ? {
+            ...org,
+            stations: this.branches(st.id).flatMap((id) => {
+              const other = this.station(id);
+              const data = other && book(other);
+              if (!data || data.closed) return [];
+              const manages = isAdmin(mine.find((s) => s.id === id)?.role || "");
+              return [
+                {
+                  id,
+                  name: data.settings.name,
+                  address: data.settings.address,
+                  code: manages ? data.code : "",
+                  people: manages ? this.members(id) : [],
+                },
+              ];
+            }),
+          }
+        : null,
+      notices: this.notices(),
+      usage: usage(b, today),
+      locked: readOnly(b, today),
       demo: !!st.demoOwner,
-      today: dateAt(),
+      today,
     };
   },
 };

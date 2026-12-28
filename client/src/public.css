@@ -332,6 +332,8 @@
   padding-bottom: 0;
 }
 .guide li b {
+  flex: none;
+  min-width: 38px;
   font-size: 26px;
   line-height: 1.25;
   font-weight: 680;
@@ -381,10 +383,13 @@
   border-radius: 16px;
   padding: 30px 26px;
 }
-.price-grid article p {
+.price-grid article ul {
+  margin-top: 9px;
+  padding: 0;
+  list-style: none;
   font-size: 14px;
+  line-height: 1.85;
   color: #46656b;
-  margin-top: 7px;
 }
 .price-grid article h3 {
   font-size: 18px;
@@ -533,6 +538,7 @@
 }
 .show-pass {
   position: relative;
+  display: block;
 }
 .show-pass input {
   padding-right: 44px !important;
@@ -544,8 +550,9 @@
   right: 5px;
 }
 .account-demo {
-  display: flex;
-  justify-content: center;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
   padding-top: 19px;
   border-top: 1px solid var(--line);
   margin-top: 23px;
@@ -925,7 +932,7 @@
   .price-grid article h3 {
     font-size: 14px;
   }
-  .price-grid article p {
+  .price-grid article ul {
     font-size: 12px;
   }
   .price-grid .btn {

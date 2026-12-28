@@ -5,7 +5,7 @@ import { serveStatic } from "./static";
 import { app, errors } from "./app";
 const http = createServer(app);
 (async () => {
-  await registerRoutes(http, app);
+  registerRoutes(app);
   app.use(errors);
   if (process.env.NODE_ENV === "production") serveStatic(app);
   else {

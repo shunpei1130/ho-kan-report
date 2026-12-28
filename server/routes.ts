@@ -1,76 +1,104 @@
-import type { Express, Request, Response } from "express";
-import { z } from "zod";
-import type { Server } from "node:http";
+import type { CookieOptions, Express, Request, Response } from "express";
+import { strToU8, zipSync } from "fflate";
 import { OAuth2Client } from "google-auth-library";
+import { z } from "zod";
 import {
   activeOrders,
-  blankPatient,
-  clean,
   dateAt,
+  feedbackKinds,
+  isAdmin,
+  livePatients,
+  logInput,
+  mayEdit,
   policy,
+  readOnly,
   stamp,
   type Book,
-  type PatientInput,
   type Role,
   type Start,
 } from "@shared/schema";
+import { csvText, ordersCsv, patientsCsv, sampleCsv, templatesCsv } from "@shared/csv";
+import { command } from "./actions";
+import { newBook, openDemo, seed } from "./demo";
+import { preview, renderLetter, sample, scanUploads, suffixOf } from "./files";
+import { summarize } from "./language";
+import { requireOcr } from "./plans";
 import {
-  store,
-  cloud,
-  securePassword,
-  verifyPassword,
-  lookup,
-  uid,
-  profile,
   book,
-  log,
+  cloud,
   Fail,
+  lookup,
+  profile,
   requireIt,
-  type Account,
+  securePassword,
+  store,
+  uid,
+  verifyPassword,
+  type Actor,
   type Person,
 } from "./storage";
-import { newBook, seed, demoProfile, demoColleagues } from "./demo";
-import { renderLetter, sample, scanUploads, preview } from "./files";
-import { summarize } from "./language";
-import { mailReady, startScheduler } from "./mail";
-import { command } from "./actions";
-import { selectPlan } from "./plans";
-import { historyOnly } from "@shared/schema";
 
 const googleId = process.env.SHIORI_GOOGLE_CLIENT_ID || "";
 const googleClient = googleId ? new OAuth2Client(googleId) : null;
-const emailSchema = z.string().trim().toLowerCase().email().max(180);
-const passwordSchema = z.string().min(8).max(128);
+const emailSchema = z.string().trim().toLowerCase().email("メールアドレスを確認してください。").max(180);
+const passwordSchema = z.string().min(8, "パスワードは8文字以上で入力してください。").max(128);
+const nameSchema = z.string().trim().min(1, "氏名を入力してください。").max(70);
 const idSchema = z.string().min(1).max(90);
+
 const visits = new Map<string, { expiry: number; n: number }>();
-function visitor(req: Request) {
-  const proxy = !cloud && req.get("x-visitor-id")?.trim();
-  if (proxy) return lookup("visitor:" + proxy);
-  const local = req.get("x-shiori-tab") || "";
-  requireIt(/^[\da-f]{40}$/.test(local), "ブラウザを再読み込みしてください。", 401);
-  return lookup("tab:" + local);
-}
-function limited(k: string, n: number, window = 60000) {
-  const t = Date.now();
-  if (cloud && visits.size > 500) for (const [key, v] of visits) if (v.expiry < t) visits.delete(key);
-  const prev = visits.get(k);
-  if (!prev || prev.expiry < t) visits.set(k, { n: 1, expiry: t + window });
+function limited(key: string, n: number, window = 60000) {
+  const now = Date.now();
+  if (visits.size > 500) for (const [k, v] of visits) if (v.expiry < now) visits.delete(k);
+  const prev = visits.get(key);
+  if (!prev || prev.expiry < now) visits.set(key, { n: 1, expiry: now + window });
   else requireIt(++prev.n <= n, "操作が続いています。少し時間をおいてからお試しください。", 429);
 }
-function current(req: Request) {
-  const ses = store.session(visitor(req), req.get("x-shiori-proof") || "");
-  requireIt(ses, "ログインの有効期限が切れました。もう一度ログインしてください。", 401);
-  return ses.a;
+// The hosting proxy sets this header itself, so a visitor cannot replace it.
+const address = (req: Request) =>
+  ((cloud ? req.get("x-real-ip") : req.socket.remoteAddress) || "不明").replace(/^::ffff:/, "").slice(0, 60);
+
+// ---- Sessions ----
+const sessionCookie = "shiori_session",
+  demoCookie = "shiori_demo";
+const hour = 3600000;
+const cookie = (maxAge: number): CookieOptions => ({
+  httpOnly: true,
+  secure: cloud,
+  sameSite: "lax",
+  path: "/",
+  maxAge,
+});
+function readCookie(req: Request, name: string) {
+  for (const part of (req.get("cookie") || "").split(";")) {
+    const [key, value = ""] = part.trim().split("=");
+    if (key === name && /^[\da-f]{60}$/.test(value)) return value;
+  }
+  return "";
 }
-const publicSession = (v: string): Start => {
-  const session = store.session(v);
-  return {
-    googleId,
-    authenticated: !!session,
-    proof: session?.proof,
-    demo: session ? !!store.station(session.a.station)?.demoOwner : false,
-  };
+const sessionKey = (token: string) => lookup("session:" + token);
+const actorOf = (req: Request) => {
+  const token = readCookie(req, sessionCookie);
+  return token ? store.session(sessionKey(token)) : undefined;
 };
+function current(req: Request) {
+  const actor = actorOf(req);
+  requireIt(actor, "ログインの有効期限が切れました。もう一度ログインしてください。", 401);
+  return actor;
+}
+function admin(req: Request) {
+  const actor = current(req);
+  requireIt(isAdmin(actor.role), "この操作は事業所管理者のみ行えます。", 403);
+  return actor;
+}
+// Every sign-in gets a new token. The one used before, if any, stops working.
+function signIn(req: Request, res: Response, user: string, station: string) {
+  const old = readCookie(req, sessionCookie),
+    token = uid() + uid();
+  if (old) store.logout(sessionKey(old));
+  store.login(sessionKey(token), user, station);
+  res.cookie(sessionCookie, token, cookie(12 * hour));
+}
+
 async function identity(input: any) {
   if (input.google) {
     requireIt(googleClient, "Googleログインは設定されていません。メールアドレスで登録できます。", 422);
@@ -90,178 +118,188 @@ async function identity(input: any) {
     password: passwordSchema.parse(input.password),
   };
 }
-async function handleAuth(action: string, input: any, v: string) {
-  if (action === "logout") {
-    store.logout(v);
-    return publicSession(v);
-  }
-  limited("auth:" + v, 25);
-  if (action === "demo") {
-    if (!store.demo(v)) {
-      const { b, files } = await seed();
-      store.atomic(() => {
-        if (store.demo(v)) return;
-        const id = uid();
-        store.addOrg(id, b, v);
-        store.addUser(
-          id,
-          demoProfile("demo-" + id.slice(0, 8) + "@example.com", b.settings.manager),
-          "",
-          "管理者",
-        );
-        demoColleagues(id);
-        for (const f of files) store.putFile(id, f.meta.id, f.body);
-      });
+function newPerson(name: string, email: string, google = ""): Person {
+  return {
+    name,
+    email,
+    consent: stamp(),
+    version: policy,
+    method: google ? "Google" : "パスワード",
+    google: google || undefined,
+  };
+}
+const agreed = (input: any) => requireIt(input.agree === true, "利用規約とプライバシーポリシーに同意してください。");
+function openInvite(token: unknown) {
+  const [station, secret] = z.string().max(130).parse(token).split("-");
+  const st = station && secret ? store.station(station) : undefined,
+    b = st && book(st);
+  requireIt(!st?.demoOwner, "デモで作成した招待リンクからは参加できません。");
+  const invite = b?.invites.find((i) => i.key === lookup("invite:" + secret) && i.until >= dateAt());
+  requireIt(
+    st && b && !b.closed && invite,
+    "この招待は利用できません。期限が切れたか、取り消された可能性があります。事業所管理者に確認してください。",
+    404,
+  );
+  return { st, b, invite };
+}
+const notLocked = (b: Book) =>
+  requireIt(!readOnly(b), "この事業所は現在、閲覧のみの期間です。事業所管理者にご確認ください。", 409);
+
+const auth: Record<string, (req: Request, res: Response, input: any) => Promise<unknown> | unknown> = {
+  logout(req, res) {
+    const actor = actorOf(req);
+    if (actor) {
+      store.log(actor.station, actor, "ログアウト", "アカウント", "ログアウト");
+      store.logout(actor.key);
     }
-    const st = store.demo(v)!;
-    const actor = store.members(st.id).find((a) => a.enabled && a.role === "管理者");
-    requireIt(actor, "デモを準備できませんでした。", 422);
-    store.login(v, actor);
-    return publicSession(v);
-  }
-  if (action === "recover") {
+    res.clearCookie(sessionCookie, { path: "/" });
+  },
+  // Each browser has its own demo and can come back to it until it is tidied up.
+  async demo(req, res) {
+    const token = readCookie(req, demoCookie) || uid() + uid(),
+      owner = lookup("demo:" + token);
+    const prepared = store.demo(owner) ? null : await seed();
+    store.atomic(() => {
+      if (prepared && !store.demo(owner)) openDemo(owner, prepared);
+      const st = store.demo(owner)!;
+      const user = store.members(st.id).find((m) => m.email.startsWith("demo-"));
+      requireIt(user, "デモを準備できませんでした。", 422);
+      store.log(st.id, user, "ログイン", "アカウント", "デモを開始");
+      signIn(req, res, user.id, st.id);
+    });
+    res.cookie(demoCookie, token, cookie(30 * 24 * hour));
+  },
+  async login(req, res, input) {
+    const info = await identity(input);
+    limited("login:" + lookup(info.email), 12, 10 * 60000);
+    const found = store.byEmail(info.email),
+      p = found && profile(found);
+    const ok =
+      p &&
+      (info.google
+        ? p.method === "Google" && p.google === info.google
+        : p.method === "パスワード" && verifyPassword(info.password, found.hash));
+    requireIt(ok && found, "ログインできません。メールアドレスとパスワードをご確認ください。", 401);
+    const open = store.openStations(found.id);
+    requireIt(open.length, "利用できる事業所がありません。事業所管理者にご確認ください。", 403);
+    const at = open.find((s) => s.id === found.station) || open[0];
+    store.atomic(() => {
+      store.log(at.id, { id: found.id, name: p.name }, "ログイン", "アカウント", "ログイン");
+      signIn(req, res, found.id, at.id);
+    });
+  },
+  async register(req, res, input) {
+    agreed(input);
+    const info = await identity(input);
+    requireIt(!store.byEmail(info.email), "そのメールアドレスは登録済みです。ログインしてください。", 409);
+    const p = newPerson(nameSchema.parse(input.name || info.name), info.email, info.google),
+      hash = info.google ? "" : securePassword(info.password);
+    store.atomic(() => {
+      let station: string,
+        role: Role = "事業所管理者";
+      if (input.join === true) {
+        // The practice ID also works as an invitation code. An administrator can raise the role later.
+        const st = store.byCode(z.string().trim().max(40).parse(input.code)),
+          b = st && book(st);
+        requireIt(st && b && !st.demoOwner && !b.closed, "事業所IDを確認してください。");
+        notLocked(b);
+        station = st.id;
+        role = "事務職員";
+      } else {
+        station = uid();
+        const name = z.string().trim().min(1, "事業所名を入力してください。").max(100).parse(input.station);
+        store.addStation(station, newBook(name, p.name, p.email));
+      }
+      const user = store.addUser(station, p, hash, role),
+        who = { id: user.id, name: p.name };
+      if (input.join === true) {
+        // Members are part of the screen, so other browsers need to reload the practice.
+        const st = store.station(station)!;
+        store.saveStation(st, book(st));
+        store.log(station, who, "登録", "スタッフ", p.name + "が事業所IDで参加");
+      } else store.log(station, who, "登録", "事業所", "事業所を登録");
+      store.agree(station, who, address(req));
+      signIn(req, res, user.id, station);
+    });
+  },
+  invite(_req, _res, input) {
+    const { b, invite } = openInvite(input.token);
+    return {
+      station: b.settings.name,
+      email: invite.email,
+      name: invite.name,
+      role: invite.role,
+      known: !!store.byEmail(invite.email),
+    };
+  },
+  join(req, res, input) {
+    agreed(input);
+    const password = passwordSchema.parse(input.password);
+    const { st, b, invite } = openInvite(input.token);
+    notLocked(b);
+    limited("join:" + lookup(invite.email), 12, 10 * 60000);
+    const found = store.byEmail(invite.email);
+    requireIt(
+      !found || (profile(found).method === "パスワード" && verifyPassword(password, found.hash)),
+      "登録済みのアカウントのパスワードを確認してください。",
+      401,
+    );
+    const p = found ? profile(found) : newPerson(nameSchema.parse(input.name), invite.email),
+      hash = found ? "" : securePassword(password);
+    store.atomic(() => {
+      const user = found || store.addUser(st.id, p, hash, invite.role);
+      if (found) {
+        const member = store.membership(found.id, st.id);
+        if (member) store.setMember(found.id, st.id, { role: invite.role, enabled: true });
+        else store.join(found.id, st.id, invite.role);
+      }
+      b.invites = b.invites.filter((i) => i.id !== invite.id);
+      store.saveStation(st, b);
+      const who = { id: user.id, name: p.name };
+      store.log(st.id, who, "登録", "スタッフ", p.name + "が招待から参加（" + invite.role + "）");
+      store.agree(st.id, who, address(req));
+      signIn(req, res, user.id, st.id);
+    });
+  },
+  recover(_req, _res, input) {
     const { email, password, recovery } = z
       .object({ email: emailSchema, password: passwordSchema, recovery: z.string().trim().max(90) })
       .parse(input);
-    limited("recover:" + lookup(email), 6, 600000);
-    const a = store.byEmail(email),
-      p = a ? profile(a) : null;
+    limited("recover:" + lookup(email), 6, 10 * 60000);
+    const user = store.byEmail(email),
+      p = user && profile(user);
     requireIt(
-      a?.enabled &&
-        p?.method === "パスワード" &&
-        p.recoveryHash &&
-        lookup("recovery:" + recovery.toUpperCase()) === p.recoveryHash,
-      "アドレスと復旧コードの組み合わせを確認してください。",
-      400,
+      p?.method === "パスワード" && p.recoveryHash && lookup("recovery:" + recovery.toUpperCase()) === p.recoveryHash,
+      "メールアドレスと復旧コードの組み合わせを確認してください。",
     );
     p.recoveryHash = undefined;
     store.atomic(() => {
-      store.update(a.id, { profile: p, hash: securePassword(password) });
-      store.logoutUser(a.id);
-      const st = store.station(a.station)!,
-        b = book(st);
-      log(b, p.name, "復旧コードでパスワードを再設定");
-      store.saveOrg(st, b, false);
+      store.update(user!.id, { profile: p, hash: securePassword(password) });
+      store.logoutUser(user!.id);
+      store.log(user!.station, { id: user!.id, name: p.name }, "更新", "アカウント", "復旧コードでパスワードを再設定");
     });
-    return { ok: true };
-  }
-  const info = await identity(input);
-  const found = store.byEmail(info.email);
-  if (action === "login") {
-    const u = found ? profile(found) : null;
-    const ok =
-      found &&
-      found.enabled &&
-      u?.method !== "デモ" &&
-      (info.google
-        ? u?.method === "Google" && u.google === info.google
-        : u?.method === "パスワード" && verifyPassword(info.password, found.hash));
-    requireIt(
-      ok && found && u,
-      "ログインできません。メールアドレス、パスワード、利用権限をご確認ください。",
-      401,
-    );
-    store.atomic(() => {
-      store.login(v, found);
-      const st = store.station(found.station)!;
-      const b = book(st);
-      log(b, u.name, "ログイン");
-      store.saveOrg(st, b, false);
-    });
-    return publicSession(v);
-  }
-  requireIt(action === "register", "この操作は利用できません。", 404);
-  requireIt(input.agree === true, "利用規約に同意してください。");
-  requireIt(!found, "そのメールアドレスは登録済みです。ログインしてください。", 409);
-  const name = z
-    .string()
-    .trim()
-    .min(1)
-    .max(70)
-    .parse(input.name || info.name);
-  const hash = info.google ? "" : securePassword(info.password);
-  const p: Person = {
-    name,
-    email: info.email,
-    consent: stamp(),
-    version: policy,
-    method: info.google ? "Google" : "パスワード",
-    google: info.google || undefined,
-  };
-  store.atomic(() => {
-    let org: string, role: Role;
-    if (input.join === true) {
-      const st = store.byCode(z.string().trim().min(5).max(40).parse(input.code));
-      requireIt(st && !st.demoOwner, "事業所の参加コードを確認してください。");
-      const b = book(st);
-      requireIt(!historyOnly(b), "この事業所は閲覧専用期間中です。管理者にご確認ください。");
-      org = st.id;
-      role = "職員";
-      log(b, p.name, "職員として参加・規約同意（" + policy + "）");
-      store.saveOrg(st, b);
-    } else {
-      org = uid();
-      role = "管理者";
-      const data = z
-        .object({
-          station: z.string().trim().min(1).max(100),
-          tier: z.number().int().min(0).max(3).default(0),
-          cycle: z.enum(["月払い", "年払い"]).default("月払い"),
-        })
-        .parse(input);
-      const b = newBook(data.station, name, info.email, data.tier, data.cycle);
-      selectPlan(b, data, input.promo);
-      log(b, p.name, "事業所を作成・規約同意（" + policy + "）");
-      store.addOrg(org, b);
-    }
-    const a = store.addUser(org, p, hash, role);
-    store.login(v, a);
-  });
-  return publicSession(v);
-}
-const csvQuote = (x: string) => {
-  const t = String(x ?? "");
-  return '"' + (/^\s*[=+@\-\t\r]/.test(t) ? "'" : "") + t.replaceAll('"', '""') + '"';
+  },
 };
-const csvBytes = (rows: string[][]) =>
-  Buffer.from("\ufeff" + rows.map((r) => r.map(csvQuote).join(",")).join("\r\n") + "\r\n", "utf8");
-function patientCsv(list: PatientInput[]) {
-  return csvBytes([
-    [
-      "患者番号",
-      "患者氏名",
-      "フリガナ",
-      "生年月日",
-      "性別",
-      "状態",
-      "電話番号",
-      "連絡先",
-      "住所",
-      "医療機関",
-      "担当医",
-      "医療機関FAX",
-      "主な疾患",
-    ],
-    ...list.map((p) => [
-      p.number,
-      p.name,
-      p.kana,
-      p.birth,
-      p.sex,
-      p.status,
-      p.phone,
-      p.contact,
-      p.address,
-      p.clinic,
-      p.doctor,
-      p.fax,
-      p.disease,
-    ]),
-  ]);
-}
-type Bundle = { bytes: Buffer; mime: string; name: string };
-type Ticket = Bundle & { visitor: string; proof: string; expires: number; user: string; role: string };
-const tickets = new Map<string, Ticket>();
+const started = (req: Request, res: Response): Start => {
+  // A cookie issued in this response is not part of the request yet.
+  const issued = String(res.getHeader("set-cookie") || "").match(/shiori_session=([\da-f]{60})/)?.[1];
+  const token = issued || (res.getHeader("set-cookie") ? "" : readCookie(req, sessionCookie)),
+    actor = token ? store.session(sessionKey(token)) : undefined;
+  return {
+    googleId,
+    authenticated: !!actor,
+    demo: !!actor && !!store.station(actor.station)?.demoOwner,
+  };
+};
+
+// ---- Files ----
+type Bundle = { bytes: Buffer; name: string; mime: string };
+const csvMime = "text/csv; charset=utf-8";
+const textFile = (name: string, text: string, mime = csvMime): Bundle => ({
+  bytes: Buffer.from(text, "utf8"),
+  name,
+  mime,
+});
 function findOriginal(b: Book, id: string) {
   const meta = activeOrders(b)
     .flatMap((o) => o.files)
@@ -269,234 +307,249 @@ function findOriginal(b: Book, id: string) {
   requireIt(meta, "この原本は閲覧できません。", 404);
   return meta;
 }
-function recordAccess(a: Account, event: string) {
+function keepBackup(actor: Actor, kind: string, file: string, detail: string) {
   store.atomic(() => {
-    const st = store.station(a.station)!;
-    const b = book(st);
-    log(b, profile(a).name, event);
-    store.saveOrg(st, b, false);
+    const st = store.station(actor.station)!,
+      b = book(st);
+    b.backups = [{ id: uid(), at: stamp(), kind, file, by: actor.name, detail }, ...b.backups].slice(0, 100);
+    store.saveStation(st, b, false);
   });
 }
-async function buildFile(a: Account, input: any): Promise<Bundle> {
-  const st = store.station(a.station)!,
-    b = book(st),
+async function buildFile(actor: Actor, input: any): Promise<Bundle> {
+  const b = book(store.station(actor.station)!),
     now = dateAt();
-  const type = z.enum(["pdf", "original", "patients", "sampleCSV", "logs", "backup"]).parse(input.type);
-  const mime = "text/csv; charset=utf-8";
-  // Keep the Japanese title in the UI and the file, not the download name.
-  // Some embedded browsers discard non-ASCII names including the extension.
-  // Never repeat a patient's name or the filename of an upload on disk.
-  if (type === "pdf") {
-    const id = idSchema.parse(input.id);
-    const l = b.letters.find((x) => x.id === id);
-    requireIt(l && activeOrders(b).some((o) => o.id === l.order), "依頼書は見つかりません。", 404);
-    const pdf = await renderLetter(l);
-    recordAccess(a, "依頼書PDFを出力");
+  const note = (action: string, target: string, detail: string) =>
+    store.log(actor.station, actor, action, target, detail);
+  const type = z
+    .enum(["letter", "original", "patients", "orders", "templates", "sample", "audit", "consent", "csv", "backup"])
+    .parse(input.type);
+  // Download names never contain a patient's name or the name of an uploaded file.
+  if (type === "letter") {
+    const r = b.requests.find((x) => x.id === idSchema.parse(input.id) && !x.deleted);
+    requireIt(r, "依頼文は見つかりません。", 404);
+    const pdf = await renderLetter(r);
+    note("出力", "依頼文", r.patientName + "の依頼文PDFを出力");
     return {
       bytes: Buffer.from(pdf.data, "base64"),
-      name:
-        "shiori-" +
-        (l.style === "FAX送付状" ? "fax" : "letter") +
-        "-" +
-        l.date +
-        "-" +
-        l.id.slice(0, 8) +
-        ".pdf",
+      name: `shiori-letter-${r.createdAt.slice(0, 10)}-${r.id.slice(0, 8)}.pdf`,
       mime: "application/pdf",
     };
   }
   if (type === "original") {
-    const target = findOriginal(b, idSchema.parse(input.id));
-    const suffix = new Map([
-      ["application/pdf", "pdf"],
-      ["image/jpeg", "jpg"],
-      ["image/png", "png"],
-      ["image/webp", "webp"],
-    ]).get(target.type);
+    const target = findOriginal(b, idSchema.parse(input.id)),
+      suffix = suffixOf(target.type);
     requireIt(suffix, "この形式の原本を出力できません。", 422);
-    recordAccess(a, "原本をダウンロード");
+    note("出力", "指示書", "指示書の原本をダウンロード");
     return {
-      bytes: store.getFile(a.station, target.id),
-      name: "shiori-original-" + target.id.slice(0, 8) + "." + suffix,
+      bytes: store.getFile(actor.station, target.id),
+      name: `shiori-original-${target.id.slice(0, 8)}.${suffix}`,
       mime: target.type,
     };
   }
-  requireIt(a.role !== "閲覧のみ", "データ出力には編集権限が必要です。", 403);
-  if (type === "sampleCSV") {
-    return {
-      bytes: patientCsv([
-        {
-          ...blankPatient(),
-          number: "D-001",
-          name: "若葉 つばさ",
-          kana: "ワカバ ツバサ",
-          birth: "1952-09-12",
-          sex: "女性",
-          clinic: "若葉サンプル医院",
-          doctor: "青空 まこと",
-        },
-        {
-          ...blankPatient(),
-          number: "D-002",
-          name: "白野 そら",
-          kana: "シラノ ソラ",
-          birth: "1949-10-22",
-          sex: "男性",
-          clinic: "あおば医院",
-        },
-      ]),
-      name: "shiori-patients-sample.csv",
-      mime,
-    };
+  if (type === "sample") {
+    const kind = z.enum(["patients", "orders", "templates"]).parse(input.kind);
+    return textFile(`shiori-${kind}-sample.csv`, sampleCsv(kind));
   }
+  requireIt(mayEdit(actor.role), "閲覧権限ではデータを出力できません。", 403);
+  const chosen = input.ids === undefined ? null : new Set(z.array(idSchema).max(5000).parse(input.ids));
+  const patients = livePatients(b).filter((p) => !chosen || chosen.has(p.id)),
+    orders = activeOrders(b).filter((o) => !chosen || chosen.has(o.id));
   if (type === "patients") {
-    const ids = new Set(z.array(idSchema).parse(input.ids));
-    recordAccess(a, "患者台帳CSVを出力");
-    return {
-      bytes: patientCsv(b.patients.filter((p) => !p.deleted && ids.has(p.id))),
-      name: "shiori-patients-" + now + ".csv",
-      mime,
-    };
+    note("出力", "患者", "患者CSVを出力（" + patients.length + "名）");
+    return textFile(`shiori-patients-${now}.csv`, patientsCsv(patients));
   }
-  requireIt(a.role === "管理者", "管理者のみ出力できます。", 403);
-  if (type === "logs") {
-    recordAccess(a, "操作履歴を出力");
-    return {
-      bytes: csvBytes([["記録日時", "操作担当", "内容"], ...b.history.map((x) => [x.at, x.actor, x.event])]),
-      name: "shiori-activity-" + now + ".csv",
-      mime,
-    };
+  if (type === "orders") {
+    note("出力", "指示書", "指示書CSVを出力（" + orders.length + "件）");
+    return textFile(`shiori-instructions-${now}.csv`, ordersCsv(orders, b.patients, b.kinds));
   }
-  recordAccess(a, "台帳と依頼履歴の控えを出力");
-  return {
-    bytes: Buffer.from(
-      JSON.stringify(
-        {
-          exported: stamp(),
-          station: b.settings.name,
-          patients: b.patients,
-          orders: b.orders,
-          letters: b.letters,
-          templates: b.templates,
-        },
-        null,
-        2,
-      ),
-      "utf8",
-    ),
-    name: "shiori-records-" + now + ".json",
-    mime: "application/json",
-  };
-}
-function deliverTicket(req: Request, res: Response) {
-  const key = String(req.params.key),
-    t = tickets.get(key);
-  requireIt(
-    t && t.expires > Date.now(),
-    "出力の有効期限が切れました。画面からもう一度作成してください。",
-    404,
+  if (type === "templates") {
+    note("出力", "テンプレート", "テンプレートCSVを出力（" + b.templates.length + "件）");
+    return textFile(`shiori-templates-${now}.csv`, templatesCsv(b.templates));
+  }
+  requireIt(isAdmin(actor.role), "この操作は事業所管理者のみ行えます。", 403);
+  if (type === "audit" || type === "consent") {
+    const q = logInput.parse({ ...input.query, type, page: 1 });
+    const all = 1e9;
+    const text =
+      type === "audit"
+        ? csvText([
+            ["日時", "ユーザー", "操作", "対象", "詳細"],
+            ...store.audit(actor.station, q, all).rows.map((r) => [r.at, r.name, r.action, r.target, r.detail]),
+          ])
+        : csvText([
+            ["日時", "ユーザー", "同意種別", "バージョン", "IPアドレス"],
+            ...store.consents(actor.station, q, all).rows.map((r) => [r.at, r.name, r.kind, r.version, r.ip]),
+          ]);
+    note("出力", "データ", (type === "audit" ? "監査ログ" : "同意ログ") + "CSVを出力");
+    return textFile(`shiori-${type}-log-${now}.csv`, text);
+  }
+  const detail = `患者${patients.length}名・指示書${orders.length}件`;
+  if (type === "csv") {
+    const name = `shiori-csv-${now}.zip`;
+    const bytes = zipSync({
+      [`shiori-patients-${now}.csv`]: strToU8(patientsCsv(patients)),
+      [`shiori-instructions-${now}.csv`]: strToU8(ordersCsv(orders, b.patients, b.kinds)),
+    });
+    keepBackup(actor, "CSVエクスポート", name, detail);
+    note("出力", "データ", "患者と指示書のCSVを出力（" + detail + "）");
+    return { bytes: Buffer.from(bytes), name, mime: "application/zip" };
+  }
+  const name = `shiori-backup-${now}.json`;
+  const { name: station, address: place, phone, fax, email } = b.settings;
+  const text = JSON.stringify(
+    {
+      app: "訪看しおり",
+      format: b.format,
+      exportedAt: stamp(),
+      station: { name: station, address: place, phone, fax, email },
+      patients: b.patients,
+      orders: b.orders,
+      requests: b.requests,
+      templates: b.templates,
+      kinds: b.kinds,
+    },
+    null,
+    2,
   );
-  if (req.get("x-visitor-id"))
-    requireIt(visitor(req) === t.visitor, "もう一度ファイルを作成してください。", 403);
-  const a = store.session(t.visitor, t.proof)?.a;
-  requireIt(a && a.id === t.user && a.role === t.role, "ファイルを開けません。", 403);
-  if (req.method !== "HEAD") tickets.delete(key);
-  requireIt(/^shiori-[a-z0-9-]+\.(?:pdf|csv|json|jpg|png|webp)$/.test(t.name), "出力名を確認してください。");
-  res.set({
-    "Content-Type": t.mime,
-    "Content-Disposition": 'attachment; filename="' + t.name + '"',
-    "Content-Length": String(t.bytes.length),
-    "Referrer-Policy": "no-referrer",
-  });
-  res.end(t.bytes);
+  keepBackup(actor, "JSONバックアップ", name, detail);
+  note("出力", "データ", "JSONバックアップを出力（" + detail + "）");
+  return textFile(name, text, "application/json; charset=utf-8");
 }
-export async function registerRoutes(_server: Server | null, app: Express) {
+
+export function registerRoutes(app: Express) {
   app.use("/api", (req, res, next) => {
     res.set({
       "Cache-Control": "private, no-store, max-age=0",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      Vary: "Origin, X-Visitor-Id, X-Shiori-Tab",
+      Vary: "Cookie",
     });
-    // Legacy embeds have an opaque origin. Origin never establishes identity.
-    if (!cloud && req.get("origin") === "null")
-      res.set({
-        "Access-Control-Allow-Origin": "null",
-        "Access-Control-Allow-Headers": "Content-Type, X-Shiori-Tab, X-Shiori-Proof, X-Shiori-App",
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-      });
-    if (req.method === "OPTIONS") {
-      res.sendStatus(204);
-      return;
-    }
-    if (!req.path.startsWith("/file/"))
-      requireIt(req.get("x-shiori-app") === "desk", "アプリ内から操作してください。", 403);
+    // The session is a cookie, so only accept requests this app itself can make.
+    const site = req.get("sec-fetch-site");
+    requireIt(
+      req.get("x-shiori-app") === "desk" && (!site || site === "same-origin"),
+      "アプリ内から操作してください。",
+      403,
+    );
     next();
   });
-  if (!cloud) app.get("/api/file/:key", deliverTicket);
   app.post("/api/bootstrap", (req, res) => {
-    res.json(publicSession(visitor(req)));
+    res.json(started(req, res));
   });
   app.post("/api/auth/:action", async (req, res) => {
-    res.json(await handleAuth(String(req.params.action), req.body || {}, visitor(req)));
+    const action = String(req.params.action);
+    requireIt(Object.hasOwn(auth, action), "この操作は利用できません。", 404);
+    if (action !== "logout") limited("auth:" + address(req), 40);
+    const result = await auth[action](req, res, req.body || {});
+    res.json(result || started(req, res));
   });
   app.post("/api/contact", (req, res) => {
-    limited("contact:" + visitor(req), 5, 600000);
+    limited("contact:" + address(req), 5, 10 * 60000);
     const d = z
       .object({
-        name: z.string().trim().min(1).max(100),
+        name: nameSchema,
         email: emailSchema,
-        body: z.string().trim().min(1).max(2000),
+        body: z.string().trim().min(1, "お問い合わせ内容を入力してください。").max(2000),
       })
       .parse(req.body);
-    res.json({ number: store.contact(d) });
+    res.json({ number: store.contact({ kind: "お問い合わせ", ...d }) });
+  });
+  app.post("/api/feedback", (req, res) => {
+    const actor = current(req);
+    limited("feedback:" + actor.id, 10, 10 * 60000);
+    const d = z
+      .object({
+        kind: z.enum(feedbackKinds, "カテゴリを選択してください。"),
+        subject: z.string().trim().min(1, "件名を入力してください。").max(150),
+        body: z.string().trim().min(1, "内容を入力してください。").max(4000),
+      })
+      .parse(req.body);
+    const me = store.members(actor.station).find((m) => m.id === actor.id)!;
+    const number = store.contact({
+      ...d,
+      name: actor.name,
+      email: me.email,
+      station: book(store.station(actor.station)!).settings.name,
+    });
+    store.log(actor.station, actor, "登録", "その他", "フィードバックを送信（受付番号 " + number + "）");
+    res.json({ number });
   });
   app.get("/api/state", (req, res) => {
-    res.json(store.state(current(req).id, mailReady));
+    res.json(store.state(current(req)));
+  });
+  app.post("/api/enter", (req, res) => {
+    const actor = current(req),
+      station = idSchema.parse(req.body?.station);
+    requireIt(
+      store.openStations(actor.id).some((s) => s.id === station),
+      "この事業所は開けません。",
+      403,
+    );
+    store.enter(actor.key, station);
+    res.json(store.state(current(req)));
   });
   app.post("/api/action", async (req, res) => {
-    const a = current(req);
-    if (req.body?.action === "settings" && req.body?.data?.test) limited("mail:" + a.station, 6, 300000);
-    if (req.body?.action === "account") limited("account:" + a.id, 16);
-    res.json(await command(a, req.body));
+    const actor = current(req),
+      body = req.body || {};
+    limited("action:" + actor.id, 150);
+    if (/^account\./.test(body.action)) limited("account:" + actor.id, 16);
+    if (body.action === "account.consent") body.data = { ip: address(req) };
+    res.json(await command(actor, body));
+  });
+  app.post("/api/log", (req, res) => {
+    const actor = admin(req),
+      q = logInput.parse(req.body);
+    res.json(q.type === "audit" ? store.audit(actor.station, q) : store.consents(actor.station, q));
   });
   app.post("/api/sample", async (req, res) => {
-    const a = current(req);
-    limited("sample:" + a.id, 24);
+    const actor = current(req);
+    limited("sample:" + actor.id, 24);
     res.json(await sample(z.enum(["patient", "order"]).parse(req.body?.mode)));
   });
   app.post("/api/scan", async (req, res) => {
-    const a = current(req);
-    requireIt(
-      a.role !== "閲覧のみ" && !historyOnly(book(store.station(a.station)!)),
-      "読み取りには編集権限が必要です。",
-      403,
-    );
-    limited("scan:" + a.id, 15);
+    const actor = current(req),
+      b = book(store.station(actor.station)!);
+    requireIt(mayEdit(actor.role), "閲覧権限では読み取りを利用できません。", 403);
+    requireIt(!readOnly(b), "閲覧のみの期間は読み取りを利用できません。", 403);
+    requireOcr(b);
+    limited("scan:" + actor.id, 15);
     const mode = z.enum(["patient", "order"]).parse(req.body?.mode);
     const result = await scanUploads(req.body.files, mode);
-    current(req);
+    // Reading takes time, so check again and count only successful readings.
+    store.atomic(() => {
+      current(req);
+      const st = store.station(actor.station)!,
+        fresh = book(st),
+        month = dateAt().slice(0, 7);
+      requireOcr(fresh);
+      fresh.ocr = { month, count: (fresh.ocr?.month === month ? fresh.ocr.count : 0) + 1 };
+      store.saveStation(st, fresh, false);
+    });
     res.json(result);
   });
   app.post("/api/summary", (req, res) => {
-    current(req);
-    const text = z.string().trim().min(1).max(8000).parse(req.body?.text);
+    const actor = current(req);
+    limited("summary:" + actor.id, 60);
+    const text = z.string().trim().min(1, "原文を入力してください。").max(8000).parse(req.body?.text);
     res.json({ summary: summarize(text) });
   });
   app.post("/api/preview", async (req, res) => {
-    const a = current(req);
-    limited("preview:" + a.id, 160);
+    const actor = current(req);
+    limited("preview:" + actor.id, 200);
     const page = z.number().int().min(1).max(24).parse(req.body?.page),
       thumb = req.body?.thumb === true;
     let data: string;
     if (req.body?.id) {
-      const id = idSchema.parse(req.body.id),
-        b = book(store.station(a.station)!);
-      const orig = findOriginal(b, id);
-      data = store.getFile(a.station, orig.id).toString("base64");
-      if (!thumb && page === 1) recordAccess(a, "指示書原本を閲覧");
+      const b = book(store.station(actor.station)!),
+        original = findOriginal(b, idSchema.parse(req.body.id));
+      data = store.getFile(actor.station, original.id).toString("base64");
+      if (!thumb && page === 1) {
+        const o = b.orders.find((x) => x.files.includes(original))!;
+        const name = b.patients.find((p) => p.id === o.patient)?.name || "";
+        store.log(actor.station, actor, "閲覧", "指示書", name + "の指示書原本を閲覧");
+      }
     } else {
-      requireIt(a.role !== "閲覧のみ", "添付には編集権限が必要です。", 403);
+      requireIt(mayEdit(actor.role), "閲覧権限では原本を追加できません。", 403);
       data = z
         .string()
         .min(20)
@@ -504,38 +557,39 @@ export async function registerRoutes(_server: Server | null, app: Express) {
         .regex(/^[A-Za-z0-9+/]+=*$/)
         .parse(req.body?.upload?.data);
     }
-    const result = await preview(data, page, thumb);
-    current(req);
-    res.json(result);
+    res.json(await preview(data, page, thumb));
   });
   app.post("/api/ticket", async (req, res) => {
-    const a = current(req);
-    limited("dl:" + a.id, 50);
-    const f = await buildFile(a, req.body || {});
-    const sid = visitor(req),
-      proof = req.get("x-shiori-proof")!;
-    requireIt(current(req).role === a.role, "権限が変更されました。もう一度お試しください。", 403);
-    if (cloud) {
-      requireIt(
-        /^shiori-[a-z0-9-]+\.(?:pdf|csv|json|jpg|png|webp)$/.test(f.name),
-        "出力名を確認してください。",
-      );
-      res.set({ "Content-Type": f.mime, "Content-Disposition": 'attachment; filename="' + f.name + '"' });
-      res.end(f.bytes);
-      return;
+    const actor = current(req);
+    limited("download:" + actor.id, 50);
+    const f = await buildFile(actor, req.body || {});
+    requireIt(/^shiori-[a-z0-9-]+\.(?:pdf|csv|json|zip|jpg|png|webp)$/.test(f.name), "出力名を確認してください。");
+    res.set({ "Content-Type": f.mime, "Content-Disposition": `attachment; filename="${f.name}"` });
+    res.end(f.bytes);
+  });
+  // Feedback and announcements are handled by whoever operates the service.
+  app.post("/api/operator", (req, res) => {
+    limited("operator:" + address(req), 30);
+    const secret = process.env.SHIORI_OPERATOR_KEY || "";
+    requireIt(secret.length >= 16, "運営者ページは設定されていません。", 503);
+    const input = z
+      .object({
+        key: z.string().max(200),
+        action: z.enum(["open", "notice", "remove"]),
+        title: z.string().trim().max(150).default(""),
+        body: z.string().trim().max(4000).default(""),
+        id: z.string().max(80).default(""),
+      })
+      .parse(req.body);
+    requireIt(lookup("operator:" + input.key) === lookup("operator:" + secret), "運営者キーを確認してください。", 401);
+    if (input.action === "notice") {
+      requireIt(input.title && input.body, "件名と内容を入力してください。");
+      store.addNotice(input.title, input.body);
     }
-    const key = uid() + uid();
-    tickets.set(key, { ...f, visitor: sid, user: a.id, role: a.role, proof, expires: Date.now() + 90000 });
-    res.json({ path: "/api/file/" + key, filename: f.name });
+    if (input.action === "remove") store.removeNotice(input.id);
+    res.json({ contacts: store.contacts(), notices: store.notices() });
   });
   app.use("/api", (_req, res) => {
     res.status(404).json({ message: "この操作は見つかりません。" });
   });
-  if (cloud) return;
-  setInterval(() => {
-    const now = Date.now();
-    for (const [k, t] of tickets) if (t.expires < now) tickets.delete(k);
-    for (const [k, t] of visits) if (t.expiry < now) visits.delete(k);
-  }, 60000).unref();
-  startScheduler();
 }

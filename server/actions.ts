@@ -1,104 +1,861 @@
 import { z } from "zod";
 import {
-  activeOrders,
-  categories,
+  assignableRoles,
   cautions,
   dateAt,
-  due,
-  letterInput,
-  limitInfo,
-  noticeId,
+  inviteInput,
+  isAdmin,
+  joinName,
+  kindInput,
+  kindOf,
+  longDate,
+  mayDelete,
+  mayEdit,
+  memoKinds,
   orderInput,
   patientInput,
-  roles,
-  settingsInput,
+  keptPatient,
+  patientStates,
+  policy,
+  readOnly,
+  requestInput,
+  requestStates,
   shift,
   stamp,
+  stationInput,
   templateInput,
   tiers,
-  clean,
   type Book,
+  type Invite,
   type Order,
+  type Original,
   type Patient,
-  type Outbox,
   type PatientInput,
-  type Role,
-  type Letter,
+  type Request,
+  type State,
+  type Template,
 } from "@shared/schema";
 import {
+  book,
+  Fail,
+  lookup,
+  makeCode,
+  profile,
+  requireIt,
+  securePassword,
   store,
   uid,
-  book,
-  profile,
-  log,
-  requireIt,
-  Fail,
-  makeCode,
-  securePassword,
   verifyPassword,
-  lookup,
-  type Account,
+  type Actor,
+  type Org,
 } from "./storage";
-import { seed, demoColleagues } from "./demo";
+import { addColleagues, newBook, seed } from "./demo";
 import { inspect, type Binary } from "./files";
-import { createMessage, deliver, mailReady } from "./mail";
-import { historyOnly } from "@shared/schema";
-import { changeCancellation, selectPlan } from "./plans";
-const id = z.string().min(1).max(80);
+import { applyPromo, changeCancellation, requireOrders, requirePatients, selectPlan } from "./plans";
+
+const idText = z.string().min(1).max(80);
+const idList = z.array(idText).min(1, "対象を選択してください。").max(500);
 const yes = z.boolean();
-function capacity(b: Book, n: number, limit?: number) {
-  const { used, max } = limitInfo(b);
-  requireIt(
-    used + n <= (limit ?? max),
-    "登録患者数の上限を超えています。設定からプランを見直してください。",
-    409,
-  );
-}
-function getPatient(b: Book, key: string, deleted = false) {
+const roleChoice = z.enum(assignableRoles, "役割を選択してください。");
+
+type Result = {
+  id?: string;
+  ids?: string[];
+  code?: string;
+  link?: string;
+  info?: string;
+  signedOut?: boolean;
+};
+type Context = {
+  b: Book;
+  st: Org;
+  actor: Actor;
+  data: any;
+  files: Binary[];
+  demo?: Awaited<ReturnType<typeof seed>>;
+  out: Result;
+  note: (action: string, target: string, detail: string) => void;
+};
+type Handler = {
+  who: "any" | "edit" | "delete" | "admin";
+  // Still available after the free period has ended.
+  always?: boolean;
+  // Does not depend on the version of the record book the browser has loaded.
+  loose?: boolean;
+  run: (c: Context) => void;
+};
+
+export function findPatient(b: Book, key: string, deleted = false) {
   const p = b.patients.find((x) => x.id === key && (deleted || !x.deleted));
   requireIt(p, "患者が見つかりません。", 404);
   return p;
 }
-function getOrder(b: Book, key: string, deleted = false) {
+export function findOrder(b: Book, key: string, deleted = false) {
   const o = b.orders.find((x) => x.id === key && (deleted || !x.deleted));
   requireIt(o, "指示書が見つかりません。", 404);
-  getPatient(b, o.patient);
+  findPatient(b, o.patient, deleted);
   return o;
 }
-function savePatient(b: Book, value: PatientInput, createOnly = false) {
-  requireIt(!value.birth || value.birth <= dateAt(), "生年月日が未来の日付になっています。");
-  requireIt(!createOnly || !value.id, "新規患者を確認してください。");
-  if (value.number)
-    requireIt(
-      !b.patients.some(
-        (p) => !p.deleted && p.id !== value.id && p.number && clean(p.number) === clean(value.number),
-      ),
-      "同じ患者番号が登録されています。番号を確認してください。",
-    );
-  if (value.id) {
-    const p = getPatient(b, value.id);
-    Object.assign(p, value);
-    return p;
-  }
-  capacity(b, 1);
-  const p = { ...value, id: uid(), deleted: false, memos: [] };
+const names = (list: { name: string }[]) =>
+  list
+    .slice(0, 5)
+    .map((x) => x.name)
+    .join("、") + (list.length > 5 ? " ほか" + (list.length - 5) + "件" : "");
+const orderTitle = (b: Book, o: Order) =>
+  (b.patients.find((p) => p.id === o.patient)?.name || "") + "／" + kindOf(b.kinds, o.kind).name;
+
+function savePatient(b: Book, value: PatientInput) {
+  requireIt(value.birth <= dateAt(), "生年月日が未来の日付になっています。");
+  const name = joinName(value.last, value.first),
+    kana = joinName(value.lastKana, value.firstKana);
+  if (value.id) return Object.assign(findPatient(b, value.id), value, { name, kana });
+  const p: Patient = { ...value, id: uid(), name, kana, deleted: false, memos: [], createdAt: stamp() };
   b.patients.push(p);
   return p;
 }
-function bind(station: string, o: Order, files: Binary[]) {
-  requireIt(o.files.length + files.length <= 40, "1件の指示書に保存できる原本は40ファイルまでです。");
-  for (const f of files) {
-    store.putFile(station, f.meta.id, f.body);
-    o.files.push(f.meta);
+function saveOrder(b: Book, value: z.infer<typeof orderInput>, by: string) {
+  requireIt(!value.end || value.start <= value.end, "指示終了日は開始日以降にしてください。");
+  findPatient(b, value.patient);
+  const kind = b.kinds.find((k) => k.id === value.kind);
+  requireIt(kind, "指示書種類を選択してください。");
+  value.issued ||= value.start;
+  if (value.id) {
+    const o = findOrder(b, value.id);
+    requireIt(!kind.deleted || o.kind === kind.id, "指示書種類を選択し直してください。");
+    return Object.assign(o, value);
   }
+  requireIt(!kind.deleted, "指示書種類を選択し直してください。");
+  const o: Order = {
+    ...value,
+    id: uid(),
+    closed: false,
+    deleted: false,
+    files: [],
+    createdAt: stamp(),
+    createdBy: by,
+  };
+  b.orders.unshift(o);
+  return o;
 }
-function permission(a: Account, action: string) {
-  if (["settings", "member", "code"].includes(action))
-    requireIt(a.role === "管理者", "管理者のみ操作できます。", 403);
-  else if (!["account", "read"].includes(action))
-    requireIt(a.role !== "閲覧のみ", "閲覧権限では変更できません。", 403);
+function storeFiles(station: string, o: Order, files: Binary[]) {
+  requireIt(o.files.length + files.length <= 40, "1件の指示書に保存できる原本は40ファイルまでです。");
+  for (const f of files) store.putFile(station, f.meta.id, f.body);
+  return files.map((f) => f.meta);
 }
-export async function command(who: Account, input: any) {
+// "new:0" points at the first uploaded file, and any other entry at one saved before.
+// A saved file missing from the list was removed on screen.
+function arrange(station: string, o: Order, added: Original[], order: unknown) {
+  if (order === undefined) {
+    o.files.push(...added);
+    return;
+  }
+  const next = z
+    .array(z.string().max(80))
+    .max(40)
+    .parse(order)
+    .map((key) => (key.startsWith("new:") ? added[Number(key.slice(4))] : o.files.find((f) => f.id === key)));
+  requireIt(
+    next.every(Boolean) && new Set(next).size === next.length && added.every((f) => next.includes(f)),
+    "原本の並び順を確認してください。",
+  );
+  for (const f of o.files) if (!next.includes(f)) store.removeFile(station, f.id);
+  o.files = next as Original[];
+}
+function invite(c: Context, email: string, role: Invite["role"], name: string, previous?: string) {
+  const { b, st, actor, out } = c;
+  requireIt(
+    !store.members(st.id).some((m) => m.email.toLowerCase() === email),
+    "このメールアドレスのスタッフは登録済みです。",
+    409,
+  );
+  const secret = uid() + uid();
+  b.invites = b.invites.filter((i) => i.id !== previous && i.email !== email && i.until >= dateAt());
+  requireIt(b.invites.length < 50, "招待中のスタッフが多すぎます。不要な招待を取り消してください。");
+  b.invites.push({
+    id: uid(),
+    name,
+    email,
+    role,
+    at: stamp(),
+    until: shift(dateAt(), 7),
+    by: actor.name,
+    key: lookup("invite:" + secret),
+  });
+  out.link = "/invite/" + st.id + "-" + secret;
+}
+
+const backupInput = z.object({
+  app: z.literal("訪看しおり", "訪看しおりのバックアップファイルを選択してください。"),
+  patients: z.array(z.record(z.string(), z.any())).max(5000),
+  orders: z.array(z.record(z.string(), z.any())).max(20000),
+  requests: z.array(z.record(z.string(), z.any())).max(20000).default([]),
+  templates: z.array(z.record(z.string(), z.any())).max(500).default([]),
+  kinds: z.array(z.record(z.string(), z.any())).max(200).default([]),
+});
+function restore({ b, st, data, note, out }: Context) {
+  const input = backupInput.parse(data.backup);
+  const text = z.string().max(3000).catch("");
+  const at = z.string().max(20).catch(stamp());
+  const tally = { added: 0, updated: 0 };
+  // Existing entries with the same ID are overwritten and all others stay untouched.
+  function merge<T extends { id: string | number }>(list: T[], next: T) {
+    const i = list.findIndex((x) => x.id === next.id);
+    if (i >= 0) list[i] = next;
+    else list.push(next);
+    tally[i >= 0 ? "updated" : "added"]++;
+  }
+  function each(label: string, rows: Record<string, any>[], run: (row: Record<string, any>) => void) {
+    rows.forEach((row, i) => {
+      try {
+        run(row);
+      } catch (e) {
+        const reason = e instanceof z.ZodError ? e.issues[0].message : e instanceof Fail ? e.message : "";
+        throw new Fail(`${label}の${i + 1}件目を読み込めません。${/[ぁ-ん]/.test(reason) ? reason : ""}`);
+      }
+    });
+  }
+  each("指示書種類", input.kinds, (row) => {
+    const k = kindInput.parse(row);
+    requireIt(k.id >= 0, "番号を確認してください。");
+    merge(b.kinds, { ...k, ...(row.deleted === true ? { deleted: true } : {}) });
+  });
+  requireIt(
+    b.kinds.some((k) => !k.deleted),
+    "指示書種類がすべて削除済みのため、読み込めません。",
+  );
+  each("テンプレート", input.templates, (row) => {
+    const t = templateInput.parse(row);
+    idText.parse(t.id);
+    merge<Template>(b.templates, { ...t, ...(row.standard === true ? { standard: true } : {}) });
+  });
+  // A backup from another station can bring a second default template.
+  const main = b.templates.find((t) => t.standard);
+  for (const t of b.templates) if (t !== main) delete t.standard;
+  each("患者", input.patients, (row) => {
+    const p = keptPatient.parse(row);
+    idText.parse(p.id);
+    requireIt(p.last || p.first, "氏名がありません。");
+    merge<Patient>(b.patients, {
+      ...p,
+      name: joinName(p.last, p.first),
+      kana: joinName(p.lastKana, p.firstKana),
+      deleted: row.deleted === true,
+      createdAt: at.parse(row.createdAt),
+      memos: z
+        .array(
+          z.object({
+            id: idText,
+            body: z.string().max(3000),
+            category: z.enum(memoKinds),
+            at: z.string().max(20),
+            author: z.string().max(100),
+          }),
+        )
+        .catch([])
+        .parse(row.memos),
+    });
+  });
+  const stored = store.fileIds(st.id),
+    known = new Map(b.orders.flatMap((o) => o.files.map((f) => [f.id, f] as const)));
+  each("指示書", input.orders, (row) => {
+    const o = orderInput.parse(row);
+    idText.parse(o.id);
+    findPatient(b, o.patient, true);
+    requireIt(
+      b.kinds.some((k) => k.id === o.kind),
+      "指示書種類がありません。",
+    );
+    // Originals are not part of the file, so only ones still kept here can be linked.
+    const files = z
+      .array(z.object({ id: z.string() }))
+      .catch([])
+      .parse(row.files)
+      .flatMap((f) => (stored.has(f.id) && known.has(f.id) ? [known.get(f.id)!] : []));
+    const current = b.orders.find((x) => x.id === o.id);
+    merge<Order>(b.orders, {
+      ...o,
+      files: current?.files.length ? current.files : files,
+      closed: row.closed === true,
+      deleted: row.deleted === true,
+      createdAt: at.parse(row.createdAt),
+      createdBy: text.parse(row.createdBy),
+    });
+  });
+  each("依頼文", input.requests, (row) => {
+    const r = requestInput.extend({ template: z.string().max(80) }).parse(row);
+    idText.parse(r.id);
+    const p = findPatient(b, r.patient, true);
+    merge<Request>(b.requests, {
+      ...r,
+      status: z.enum(requestStates).catch("作成済み").parse(row.status),
+      createdAt: at.parse(row.createdAt),
+      createdBy: text.parse(row.createdBy),
+      patientName: text.parse(row.patientName) || p.name,
+      birth: text.parse(row.birth) || p.birth,
+      note: text.parse(row.note),
+      station: z
+        .object({
+          name: z.string().max(200),
+          address: z.string().max(500),
+          phone: z.string().max(200),
+          fax: z.string().max(200),
+          email: z.string().max(200),
+        })
+        .catch(snapshot(b))
+        .parse(row.station),
+    });
+  });
+  requirePatients(b, 0);
+  const detail = `追加${tally.added}件・更新${tally.updated}件`;
+  b.backups.unshift({
+    id: uid(),
+    at: stamp(),
+    kind: "JSONインポート",
+    file: z.string().max(200).catch("").parse(data.file),
+    by: out.info || "",
+    detail,
+  });
+  b.backups = b.backups.slice(0, 100);
+  out.info = "データを復元しました（" + detail + "）。";
+  note("取り込み", "データ", "JSONバックアップから復元（" + detail + "）");
+}
+const snapshot = ({ settings: s }: Book) => ({
+  name: s.name,
+  address: s.address,
+  phone: s.phone,
+  fax: s.fax,
+  email: s.email || "",
+});
+
+const handlers: Record<string, Handler> = {
+  // ---- Patients ----
+  "patient.save": {
+    who: "edit",
+    run({ b, data, out, note }) {
+      const v = patientInput.parse(data.value);
+      if (!v.id) requirePatients(b, 1);
+      const p = savePatient(b, v);
+      out.id = p.id;
+      note(v.id ? "更新" : "登録", "患者", p.name);
+    },
+  },
+  "patient.import": {
+    who: "edit",
+    run({ b, data, out, note }) {
+      const rows = z.array(patientInput).min(1).max(500).parse(data.rows);
+      requirePatients(b, rows.length);
+      out.ids = rows.map((v) => savePatient(b, { ...v, id: "" }).id);
+      note("取り込み", "患者", "CSVから" + rows.length + "名を登録");
+    },
+  },
+  "patient.delete": {
+    who: "delete",
+    run({ b, data, note }) {
+      const list = idList.parse(data.ids).map((id) => findPatient(b, id));
+      for (const p of list) p.deleted = true;
+      note("削除", "患者", names(list));
+    },
+  },
+  "patient.restore": {
+    who: "delete",
+    run({ b, data, note }) {
+      const list = idList.parse(data.ids).map((id) => findPatient(b, id, true));
+      requireIt(!list.some((p) => p.mergedInto), "統合した患者は復元できません。");
+      requirePatients(b, list.filter((p) => p.deleted).length);
+      for (const p of list) p.deleted = false;
+      note("復元", "患者", names(list));
+    },
+  },
+  "patient.status": {
+    who: "edit",
+    run({ b, data, note }) {
+      const p = findPatient(b, idText.parse(data.id));
+      p.status = z.enum(patientStates).parse(data.status);
+      note("更新", "患者", p.name + "の状態を「" + p.status + "」に変更");
+    },
+  },
+  memo: {
+    who: "edit",
+    run({ b, data, actor, out, note }) {
+      const p = findPatient(b, idText.parse(data.patient));
+      const at = p.memos.findIndex((m) => m.id === data.id);
+      requireIt(!data.id || at >= 0, "メモが見つかりません。", 404);
+      if (data.remove === true) {
+        requireIt(mayDelete(actor.role), "メモを削除する権限がありません。", 403);
+        requireIt(at >= 0, "削除するメモを選択してください。");
+        p.memos.splice(at, 1);
+        note("削除", "患者", p.name + "のメモ");
+        return;
+      }
+      const memo = {
+        id: at >= 0 ? String(data.id) : uid(),
+        body: z.string().trim().min(1, "メモを入力してください。").max(3000).parse(data.body),
+        category: z.enum(memoKinds).parse(data.category),
+        at: stamp(),
+        author: actor.name,
+      };
+      if (at >= 0) p.memos.splice(at, 1);
+      p.memos.unshift(memo);
+      out.id = memo.id;
+      note(at >= 0 ? "更新" : "登録", "患者", p.name + "のメモ");
+    },
+  },
+  "patient.merge": {
+    who: "admin",
+    run({ b, data, note, out }) {
+      const from = findPatient(b, idText.parse(data.from)),
+        to = findPatient(b, idText.parse(data.to));
+      requireIt(from.id !== to.id, "統合元と統合先には、別の患者を選択してください。");
+      for (const o of b.orders) if (o.patient === from.id) o.patient = to.id;
+      for (const r of b.requests) if (r.patient === from.id) r.patient = to.id;
+      to.memos = [...to.memos, ...from.memos].sort((x, y) => y.at.localeCompare(x.at));
+      from.memos = [];
+      // Blank items are filled from the merged record. The parts of a name only move together.
+      const target = to as Record<string, any>,
+        kept = ["id", "mergedInto", "last", "first", "lastKana", "firstKana"];
+      if (!to.kana) Object.assign(to, { lastKana: from.lastKana, firstKana: from.firstKana });
+      for (const [key, value] of Object.entries(from))
+        if (typeof value === "string" && value && target[key] === "" && !kept.includes(key)) target[key] = value;
+      if (to.sex === "未回答") to.sex = from.sex;
+      from.deleted = true;
+      from.mergedInto = to.id;
+      out.id = to.id;
+      note("統合", "患者", from.name + "（統合元）を" + to.name + "（統合先）に統合");
+    },
+  },
+  // ---- Instructions ----
+  "order.save": {
+    who: "edit",
+    run({ b, st, data, files, actor, out, note }) {
+      const v = orderInput.parse(data.value);
+      requireIt(v.end || v.id, "指示終了日を入力してください。");
+      if (!v.id) requireOrders(b, 1);
+      const o = saveOrder(b, v, actor.name);
+      arrange(st.id, o, storeFiles(st.id, o, files), data.arrange);
+      out.id = o.id;
+      const over = cautions(o, b).length ? "（期間または件数の注意あり）" : "";
+      note(v.id ? "更新" : "登録", "指示書", orderTitle(b, o) + over);
+    },
+  },
+  "order.attach": {
+    who: "edit",
+    run({ b, st, data, files, out, note }) {
+      const o = findOrder(b, idText.parse(data.id));
+      requireIt(files.length, "追加する原本を選択してください。");
+      arrange(st.id, o, storeFiles(st.id, o, files), data.arrange);
+      out.id = o.id;
+      note("更新", "指示書", orderTitle(b, o) + "に原本を" + files.length + "件追加");
+    },
+  },
+  "order.import": {
+    who: "edit",
+    run({ b, data, actor, out, note }) {
+      const rows = z.array(orderInput).min(1).max(500).parse(data.rows);
+      requireOrders(b, rows.length);
+      out.ids = rows.map((v) => saveOrder(b, { ...v, id: "" }, actor.name).id);
+      note("取り込み", "指示書", "CSVから" + rows.length + "件を登録");
+    },
+  },
+  "order.delete": {
+    who: "delete",
+    run({ b, data, note }) {
+      const o = findOrder(b, idText.parse(data.id));
+      o.deleted = true;
+      note("削除", "指示書", orderTitle(b, o));
+    },
+  },
+  "order.restore": {
+    who: "delete",
+    run({ b, data, note }) {
+      const o = findOrder(b, idText.parse(data.id), true);
+      findPatient(b, o.patient);
+      o.deleted = false;
+      note("復元", "指示書", orderTitle(b, o));
+    },
+  },
+  "order.close": {
+    who: "edit",
+    run({ b, data, note }) {
+      const o = findOrder(b, idText.parse(data.id));
+      o.closed = yes.parse(data.closed);
+      note("更新", "指示書", orderTitle(b, o) + (o.closed ? "を終了" : "の終了を取り消し"));
+    },
+  },
+  // ---- Requests and templates ----
+  "request.save": {
+    who: "edit",
+    run({ b, data, actor, out, note }) {
+      const v = requestInput.parse(data.value),
+        p = findPatient(b, v.patient),
+        old = v.id ? b.requests.find((r) => r.id === v.id) : undefined;
+      requireIt(!v.id || old, "依頼文が見つかりません。", 404);
+      const next: Request = {
+        ...v,
+        id: old?.id || uid(),
+        status: old?.status || "作成済み",
+        createdAt: old?.createdAt || stamp(),
+        createdBy: old?.createdBy || actor.name,
+        patientName: p.name,
+        birth: p.birth,
+        station: snapshot(b),
+        note: old?.note || "",
+      };
+      if (old) Object.assign(old, next);
+      else b.requests.unshift(next);
+      out.id = next.id;
+      note(old ? "更新" : "登録", "依頼文", p.name + "／" + v.method);
+    },
+  },
+  "request.status": {
+    who: "edit",
+    run({ b, data, note }) {
+      const r = b.requests.find((x) => x.id === data.id);
+      requireIt(r, "依頼文が見つかりません。", 404);
+      r.status = z.enum(requestStates).parse(data.status);
+      note("更新", "依頼文", r.patientName + "の状況を「" + r.status + "」に変更");
+    },
+  },
+  "request.delete": {
+    who: "delete",
+    run({ b, data, note }) {
+      const r = b.requests.find((x) => x.id === data.id);
+      requireIt(r, "依頼文が見つかりません。", 404);
+      b.requests = b.requests.filter((x) => x !== r);
+      note("削除", "依頼文", r.patientName);
+    },
+  },
+  "template.save": {
+    who: "edit",
+    run({ b, data, out, note }) {
+      const v = templateInput.parse(data.value);
+      const old = v.id ? b.templates.find((t) => t.id === v.id) : undefined;
+      requireIt(!v.id || old, "テンプレートが見つかりません。", 404);
+      if (old) Object.assign(old, v);
+      else b.templates.push({ ...v, id: uid() });
+      out.id = old?.id || b.templates.at(-1)!.id;
+      note(old ? "更新" : "登録", "テンプレート", v.name);
+    },
+  },
+  "template.import": {
+    who: "edit",
+    run({ b, data, note }) {
+      const rows = z.array(templateInput).min(1).max(100).parse(data.rows);
+      for (const v of rows) b.templates.push({ ...v, id: uid() });
+      note("取り込み", "テンプレート", "CSVから" + rows.length + "件を登録");
+    },
+  },
+  "template.delete": {
+    who: "delete",
+    run({ b, data, note }) {
+      const t = b.templates.find((x) => x.id === data.id);
+      requireIt(t, "テンプレートが見つかりません。", 404);
+      requireIt(b.templates.length > 1, "テンプレートは1件以上必要です。編集して使ってください。", 409);
+      b.templates = b.templates.filter((x) => x !== t);
+      if (t.standard) b.templates[0].standard = true;
+      note("削除", "テンプレート", t.name);
+    },
+  },
+  "kind.save": {
+    who: "edit",
+    run({ b, data, out, note }) {
+      const v = kindInput.parse(data.value);
+      requireIt(
+        !b.kinds.some((k) => !k.deleted && k.id !== v.id && k.name === v.name),
+        "同じ名前の指示書種類があります。",
+        409,
+      );
+      const old = b.kinds.find((k) => k.id === v.id && !k.deleted);
+      requireIt(v.id < 0 || old, "指示書種類が見つかりません。", 404);
+      if (old) Object.assign(old, v);
+      else b.kinds.push({ ...v, id: Math.max(...b.kinds.map((k) => k.id)) + 1 });
+      out.id = String(old?.id ?? b.kinds.at(-1)!.id);
+      note(old ? "更新" : "登録", "指示書種類", v.name + "（" + v.days + "日）");
+    },
+  },
+  "kind.delete": {
+    who: "delete",
+    run({ b, data, note }) {
+      const k = b.kinds.find((x) => x.id === data.id && !x.deleted);
+      requireIt(k, "指示書種類が見つかりません。", 404);
+      requireIt(b.kinds.filter((x) => !x.deleted).length > 1, "指示書種類は1件以上必要です。", 409);
+      k.deleted = true;
+      note("削除", "指示書種類", k.name);
+    },
+  },
+  // ---- Practice, staff and plan ----
+  "station.save": {
+    who: "edit",
+    run({ b, data, note }) {
+      Object.assign(b.settings, stationInput.parse(data.value));
+      note("更新", "事業所", "事業所情報");
+    },
+  },
+  "station.code": {
+    who: "admin",
+    run({ b, note }) {
+      b.code = makeCode();
+      note("更新", "事業所", "事業所IDを再発行");
+    },
+  },
+  "station.leave": {
+    who: "any",
+    always: true,
+    run({ b, st, actor, out }) {
+      requireIt(!st.demoOwner, "デモでは退会できません。");
+      const others = store.members(st.id).filter((m) => m.id !== actor.id && m.enabled);
+      requireIt(
+        !others.length || !isAdmin(actor.role) || others.some((m) => isAdmin(m.role)),
+        "ほかのスタッフが利用中です。先に別のスタッフを事業所管理者に変更してください。",
+        409,
+      );
+      if (!others.length) {
+        b.closed = true;
+        b.invites = [];
+      }
+      store.log(st.id, actor, "その他", "事業所", others.length ? "事業所から退会" : "退会により事業所を閉鎖");
+      store.leave(actor.id, st.id);
+      out.signedOut = !store.openStations(actor.id).length;
+    },
+  },
+  "invite.create": {
+    who: "admin",
+    run(c) {
+      const { email, role, name } = inviteInput.parse(c.data);
+      requireIt(!c.data.named || name, "氏名を入力してください。");
+      invite(c, email, role, name);
+      c.note("登録", "スタッフ", (name || email) + "を" + role + "として招待");
+    },
+  },
+  "invite.renew": {
+    who: "admin",
+    run(c) {
+      const i = c.b.invites.find((x) => x.id === c.data.id);
+      requireIt(i, "招待が見つかりません。", 404);
+      invite(c, i.email, i.role, i.name, i.id);
+      c.note("更新", "スタッフ", (i.name || i.email) + "の招待リンクを再発行");
+    },
+  },
+  "invite.cancel": {
+    who: "admin",
+    run({ b, data, note }) {
+      const i = b.invites.find((x) => x.id === data.id);
+      requireIt(i, "招待が見つかりません。", 404);
+      b.invites = b.invites.filter((x) => x !== i);
+      note("削除", "スタッフ", (i.name || i.email) + "の招待を取り消し");
+    },
+  },
+  "member.save": {
+    who: "admin",
+    run({ st, data, actor, note }) {
+      const m = store.members(st.id).find((x) => x.id === data.id);
+      requireIt(m && m.id !== actor.id, "ほかのスタッフを選択してください。");
+      const role = data.role === undefined ? undefined : roleChoice.parse(data.role);
+      const enabled = data.enabled === undefined ? undefined : yes.parse(data.enabled);
+      store.setMember(m.id, st.id, {
+        ...(role ? { role } : {}),
+        ...(enabled === undefined ? {} : { enabled }),
+      });
+      note("更新", "スタッフ", m.name + (role ? "の役割を「" + role + "」に変更" : "の利用を再開"));
+    },
+  },
+  "member.remove": {
+    who: "admin",
+    run({ st, data, actor, note }) {
+      const m = store.members(st.id).find((x) => x.id === data.id);
+      requireIt(m && m.id !== actor.id, "ほかのスタッフを選択してください。");
+      store.leave(m.id, st.id);
+      note("削除", "スタッフ", m.name);
+    },
+  },
+  "org.save": {
+    who: "admin",
+    run({ st, data, note }) {
+      const name = z.string().trim().min(1, "組織名を入力してください。").max(100).parse(data.name);
+      store.saveOrg(st.id, name);
+      note("更新", "事業所", "組織名を「" + name + "」に変更");
+    },
+  },
+  "org.add": {
+    who: "admin",
+    run({ st, data, actor, note, out }) {
+      const v = z
+        .object({
+          name: z.string().trim().min(1, "事業所名を入力してください。").max(100),
+          address: z.string().trim().max(180).default(""),
+          phone: z.string().trim().max(180).default(""),
+        })
+        .parse(data);
+      const list = store.branches(st.id);
+      requireIt(list.length < 20, "1つの組織に登録できる事業所は20か所までです。", 409);
+      const id = uid(),
+        org = store.saveOrg(st.id),
+        next = newBook(v.name);
+      Object.assign(next.settings, { address: v.address, phone: v.phone });
+      store.addStation(id, next, st.demoOwner ? st.demoOwner.split("/")[0] + "/" + id : undefined);
+      store.addBranch(org, id);
+      store.join(actor.id, id, "事業所管理者");
+      store.log(id, actor, "登録", "事業所", v.name);
+      out.id = id;
+      note("登録", "事業所", v.name + "を組織に追加");
+    },
+  },
+  "org.rename": {
+    who: "admin",
+    run({ b, st, data, actor, note }) {
+      const name = z.string().trim().min(1, "事業所名を入力してください。").max(100).parse(data.name);
+      const id = idText.parse(data.id);
+      if (id === st.id) b.settings.name = name;
+      else {
+        const other = store.station(id);
+        requireIt(
+          other && store.branches(st.id).includes(id) && isAdmin(store.membership(actor.id, id)?.role || ""),
+          "この事業所名は変更できません。",
+          403,
+        );
+        const next = book(other);
+        next.settings.name = name;
+        store.saveStation(other, next);
+        store.log(id, actor, "更新", "事業所", "事業所名を「" + name + "」に変更");
+      }
+      note("更新", "事業所", "事業所名を「" + name + "」に変更");
+    },
+  },
+  "plan.select": {
+    who: "admin",
+    always: true,
+    run({ b, data, note }) {
+      const v = z
+        .object({
+          tier: z
+            .number()
+            .int()
+            .min(0)
+            .max(tiers.length - 1),
+          cycle: z.enum(["月払い", "年払い"]),
+        })
+        .parse(data);
+      selectPlan(b, v);
+      note("更新", "プラン", tiers[v.tier].name + (v.tier ? "（" + v.cycle + "）" : "") + "に変更");
+    },
+  },
+  "plan.promo": {
+    who: "admin",
+    always: true,
+    run({ b, data, note }) {
+      applyPromo(b, z.string().max(40).parse(data.code));
+      note("更新", "プラン", "プロモコードを適用（無料期間は" + longDate(b.trialEnd) + "まで）");
+    },
+  },
+  "plan.cancel": {
+    who: "admin",
+    always: true,
+    run({ b, data, note }) {
+      const cancel = yes.parse(data.cancel);
+      changeCancellation(b, cancel);
+      note("更新", "プラン", cancel ? "期間末での解約を予約" : "解約の予約を取り消し");
+    },
+  },
+  "backup.import": {
+    who: "admin",
+    run(c) {
+      c.out.info = c.actor.name;
+      restore(c);
+    },
+  },
+  // ---- The signed-in person ----
+  "account.name": {
+    who: "any",
+    always: true,
+    loose: true,
+    run({ data, actor, note }) {
+      const p = profile(store.user(actor.id)!);
+      p.name = z.string().trim().min(1, "氏名を入力してください。").max(70).parse(data.name);
+      store.update(actor.id, { profile: p });
+      note("更新", "アカウント", "表示名を変更");
+    },
+  },
+  "account.consent": {
+    who: "any",
+    always: true,
+    loose: true,
+    run({ st, data, actor }) {
+      const p = profile(store.user(actor.id)!);
+      Object.assign(p, { consent: stamp(), version: policy });
+      store.update(actor.id, { profile: p });
+      store.agree(st.id, actor, String(data.ip || ""));
+    },
+  },
+  "account.password": {
+    who: "any",
+    always: true,
+    loose: true,
+    run({ data, actor, note }) {
+      const u = store.user(actor.id)!,
+        p = profile(u);
+      requireIt(
+        p.method === "パスワード" && verifyPassword(z.string().max(128).parse(data.current), u.hash),
+        "現在のパスワードを確認してください。",
+      );
+      const password = z
+        .string()
+        .min(8, "新しいパスワードは8文字以上で入力してください。")
+        .max(128)
+        .parse(data.password);
+      p.recoveryHash = undefined;
+      store.update(actor.id, { hash: securePassword(password), profile: p });
+      note("更新", "アカウント", "パスワードを変更");
+    },
+  },
+  "account.recovery": {
+    who: "any",
+    always: true,
+    loose: true,
+    run({ data, actor, out, note }) {
+      const u = store.user(actor.id)!,
+        p = profile(u);
+      requireIt(
+        p.method === "パスワード" && verifyPassword(z.string().max(128).parse(data.current), u.hash),
+        "現在のパスワードを確認してください。",
+      );
+      out.code = uid()
+        .match(/.{1,5}/g)!
+        .join("-")
+        .toUpperCase();
+      p.recoveryHash = lookup("recovery:" + out.code);
+      store.update(actor.id, { profile: p });
+      note("登録", "アカウント", "復旧コードを発行");
+    },
+  },
+  "demo.reset": {
+    who: "admin",
+    always: true,
+    run({ b, st, demo, note }) {
+      requireIt(demo && st.demoOwner, "初期化できるのはデモだけです。", 403);
+      store.clearDemo(st.id);
+      const code = b.code;
+      Object.assign(b, demo.b, { code });
+      for (const f of demo.files) store.putFile(st.id, f.meta.id, f.body);
+      addColleagues(st.id);
+      note("その他", "データ", "デモを初期化");
+    },
+  },
+};
+
+function allow(actor: Actor, handler: Handler) {
+  requireIt(
+    handler.who === "any" ||
+      (handler.who === "admin" && isAdmin(actor.role)) ||
+      (handler.who === "delete" && mayDelete(actor.role)) ||
+      (handler.who === "edit" && mayEdit(actor.role)),
+    handler.who === "admin"
+      ? "この操作は事業所管理者のみ行えます。"
+      : handler.who === "delete"
+        ? "削除の権限がありません。事業所管理者または看護師に依頼してください。"
+        : "閲覧権限では変更できません。",
+    403,
+  );
+}
+export async function command(who: Actor, input: unknown): Promise<Result & { state?: State }> {
   const { action, data, revision } = z
     .object({
       action: z.string().min(1).max(30),
@@ -106,325 +863,35 @@ export async function command(who: Account, input: any) {
       revision: z.number().int().positive(),
     })
     .parse(input);
-  permission(who, action);
+  const handler = Object.hasOwn(handlers, action) ? handlers[action] : undefined;
+  requireIt(handler, "操作を確認してください。", 404);
+  allow(who, handler);
   // Decode attachments before the synchronous transaction; re-check account status,
   // ownership and revision afterwards. A failed validation leaves no orphan records.
-  const files = action === "attach" || action === "order" ? await inspect(data.files ?? []) : [];
-  const reset = action === "account" && data.method === "reset";
-  if (reset) requireIt(profile(who).method === "デモ", "初期化はデモのみ可能です。", 403);
-  const fresh = reset ? await seed() : undefined;
-  const result: { id?: string; code?: string; info?: string; mail?: Outbox } = {};
+  const files = action === "order.attach" || action === "order.save" ? await inspect(data.files ?? []) : [];
+  const demo = action === "demo.reset" && store.station(who.station)?.demoOwner ? await seed() : undefined;
+  const out: Result = {};
   store.atomic(() => {
-    const actor = store.member(who.id);
-    requireIt(actor && actor.enabled && actor.station === who.station, "ログインし直してください。", 401);
-    permission(actor, action);
-    const st = store.station(actor.station)!;
-    let b = book(st);
-    const u = profile(actor);
-    if (historyOnly(b)) {
-      const allowed =
-        action === "account" ||
-        action === "read" ||
-        action === "member" ||
-        (action === "settings" && data.section === "plan");
-      requireIt(
-        allowed,
-        "利用期間が終了したため、履歴の閲覧のみ可能です。管理者は「プラン」から利用を再開できます。",
-        403,
-      );
-    }
+    const actor = store.session(who.key);
+    requireIt(actor?.id === who.id && actor.station === who.station, "ログインし直してください。", 401);
+    allow(actor, handler);
+    const st = store.station(actor.station)!,
+      b = book(st);
     requireIt(
-      st.version === revision || action === "read",
-      "ほかの操作で台帳が更新されました。閉じて最新の情報に更新してから、もう一度お試しください。",
+      handler.always || !readOnly(b),
+      "無料期間または契約期間が終了したため、閲覧のみ可能です。プラン管理でプランを選択してください。",
+      403,
+    );
+    requireIt(
+      handler.loose || st.version === revision,
+      "ほかの操作でデータが更新されました。最新の情報に更新したので、もう一度お試しください。",
       409,
     );
-    let activity = "";
-    switch (action) {
-      case "patient": {
-        const p = patientInput.parse(data.value);
-        result.id = savePatient(b, p).id;
-        activity = p.id ? "患者情報を編集" : "患者を登録";
-        break;
-      }
-      case "import": {
-        const values = z.array(patientInput).min(1).max(500).parse(data.rows);
-        capacity(b, values.length);
-        const existing = new Set(b.patients.filter((p) => !p.deleted).map((p) => clean(p.name) + p.birth));
-        for (const v of values) {
-          const sig = clean(v.name) + v.birth;
-          requireIt(!existing.has(sig), "同じ氏名と生年月日の行が含まれています。");
-          existing.add(sig);
-          savePatient(b, v, true);
-        }
-        activity = "患者を一括登録（" + values.length + "名）";
-        break;
-      }
-      case "patientTrash": {
-        const p = getPatient(b, id.parse(data.id), true),
-          del = yes.parse(data.deleted);
-        if (!del && p.deleted) {
-          capacity(b, 1);
-          if (p.number)
-            requireIt(
-              !b.patients.some((v) => !v.deleted && clean(v.number) === clean(p.number)),
-              "使用中の患者番号です。先に重複を解消してください。",
-            );
-        }
-        p.deleted = del;
-        activity = del ? "患者をごみ箱に移動" : "患者を復元";
-        break;
-      }
-      case "memo": {
-        const p = getPatient(b, id.parse(data.patient));
-        const existing = p.memos.findIndex((m) => m.id === data.id);
-        if (data.id) requireIt(existing >= 0, "メモが見つかりません。", 404);
-        if (data.remove === true) {
-          requireIt(existing >= 0, "削除するメモを選択してください。");
-          p.memos.splice(existing, 1);
-          activity = "メモを削除";
-          break;
-        }
-        const body = z.string().trim().min(1).max(3000).parse(data.body),
-          category = z.enum(categories).parse(data.category);
-        const memo = { id: existing >= 0 ? data.id : uid(), body, category, at: stamp(), author: u.name };
-        if (existing >= 0) p.memos.splice(existing, 1);
-        p.memos.unshift(memo);
-        activity = "患者メモを保存";
-        result.id = memo.id;
-        break;
-      }
-      case "order": {
-        const v = orderInput.parse(data.value);
-        requireIt(v.start <= v.end, "終了日は開始日以降にしてください。");
-        if (data.newPatient) {
-          requireIt(!v.id, "既存指示書の患者は変更できません。");
-          const p = savePatient(b, patientInput.parse(data.newPatient), true);
-          v.patient = p.id;
-        }
-        const p = getPatient(b, v.patient);
-        if (!v.doctor) v.doctor = p.doctor;
-        if (!v.clinic) v.clinic = p.clinic;
-        if (!v.assignee) v.assignee = u.name;
-        if (data.previous) {
-          const prev = getOrder(b, id.parse(data.previous));
-          requireIt(prev.patient === v.patient && !v.id, "次回分の対象患者が異なります。");
-        }
-        const notes = cautions(v, b);
-        requireIt(
-          !notes.length || data.confirmed === true,
-          "期間と件数を照合してください。" + notes.join(" "),
-          409,
-        );
-        let o: Order;
-        if (v.id) {
-          o = getOrder(b, v.id);
-          requireIt(o.patient === v.patient, "患者は変更できません。");
-          Object.assign(o, v);
-        } else {
-          o = { ...v, id: uid(), closed: false, deleted: false, files: [] };
-          b.orders.unshift(o);
-        }
-        bind(st.id, o, files);
-        result.id = o.id;
-        activity =
-          (data.newPatient
-            ? "患者と指示書を同時登録"
-            : data.previous
-              ? "次回の指示書を作成"
-              : v.id
-                ? "指示書を更新"
-                : "指示書を登録") + (notes.length ? "（警告を確認済み）" : "");
-        break;
-      }
-      case "closeOrder": {
-        const o = getOrder(b, id.parse(data.id));
-        o.closed = yes.parse(data.closed);
-        activity = o.closed ? "指示書を終了" : "指示書の終了を取消";
-        break;
-      }
-      case "orderTrash": {
-        const o = getOrder(b, id.parse(data.id), true);
-        o.deleted = yes.parse(data.deleted);
-        activity = o.deleted ? "指示書をごみ箱に移動" : "指示書を復元";
-        break;
-      }
-      case "attach": {
-        const o = getOrder(b, id.parse(data.id));
-        requireIt(files.length, "添付する原本を選択してください。");
-        bind(st.id, o, files);
-        activity = "原本を追加（" + files.length + "件）";
-        break;
-      }
-      case "removeFile": {
-        const o = getOrder(b, id.parse(data.id)),
-          file = id.parse(data.file);
-        requireIt(
-          o.files.some((f) => f.id === file),
-          "原本が見つかりません。",
-          404,
-        );
-        o.files = o.files.filter((f) => f.id !== file);
-        store.removeFile(st.id, file);
-        activity = "原本を削除";
-        break;
-      }
-      case "letter": {
-        const v = letterInput.parse(data.value),
-          o = getOrder(b, v.order),
-          p = getPatient(b, o.patient);
-        requireIt(v.start <= v.end, "希望する指示期間を確認してください。");
-        const old = b.letters.find((l) => l.id === v.id);
-        if (v.id) requireIt(old && old.order === o.id, "依頼書が見つかりません。", 404);
-        const history = old?.history || [],
-          at = stamp();
-        if (
-          !old ||
-          old.stage !== v.stage ||
-          old.note !== v.note ||
-          old.owner !== v.owner ||
-          old.date !== v.date
-        )
-          history.unshift({ stage: v.stage, note: v.note, author: u.name, at });
-        const entry: Letter = {
-          ...v,
-          id: v.id || uid(),
-          patientName: old?.patientName || p.name,
-          birth: old?.birth ?? p.birth,
-          kind: old?.kind ?? o.kind,
-          history,
-          updated: at,
-        };
-        b.letters = b.letters.filter((l) => l.id !== entry.id);
-        b.letters.unshift(entry);
-        result.id = entry.id;
-        activity = (old ? "更新依頼を変更" : "更新依頼を作成") + "（" + v.stage + "）";
-        break;
-      }
-      case "template": {
-        if (data.remove === true) {
-          const target = id.parse(data.value?.id);
-          requireIt(
-            b.templates.some((t) => t.id === target),
-            "該当するテンプレートがありません。",
-          );
-          b.templates = b.templates.filter((t) => t.id !== target);
-          activity = "依頼文テンプレートを削除";
-          break;
-        }
-        const t = templateInput.parse(data.value);
-        if (t.id) {
-          const old = b.templates.find((x) => x.id === t.id);
-          requireIt(old, "テンプレートがありません。", 404);
-          Object.assign(old, t);
-        } else {
-          t.id = uid();
-          b.templates.push(t);
-        }
-        result.id = t.id;
-        activity = "依頼文テンプレートを保存";
-        break;
-      }
-      case "settings": {
-        const value = settingsInput.parse(data.value);
-        const sec = z.enum(["org", "plan", "notify"]).parse(data.section);
-        if (sec === "org") {
-          const { name, phone, fax, manager, address } = value;
-          Object.assign(b.settings, { name, phone, fax, manager, address });
-          activity = "事業所情報を更新";
-        } else if (sec === "plan") {
-          if (data.cancel !== undefined) {
-            const cancel = yes.parse(data.cancel);
-            changeCancellation(b, cancel);
-            activity = cancel ? "検証用プランを期間末で解約予約" : "検証用プランの解約予約を取り消し";
-          } else {
-            selectPlan(b, value, data.promo);
-            activity = "検証用プランを変更（" + tiers[value.tier].name + "）";
-          }
-        } else {
-          const { lead, emails, mailing, hour } = value;
-          requireIt((!mailing && !data.test) || emails.length, "メール通知の送信先を設定してください。");
-          Object.assign(b.settings, { lead, emails, mailing, hour });
-          activity = "期限通知の設定を更新";
-          if (data.test === true) {
-            result.mail = createMessage(b, false, !st.demoOwner);
-            activity += "・テスト通知を作成";
-          }
-        }
-        break;
-      }
-      case "code": {
-        requireIt(!st.demoOwner, "デモには職員を招待できません。");
-        b.code = makeCode();
-        activity = "事業所の参加コードを再発行";
-        break;
-      }
-      case "member": {
-        const m = store.member(id.parse(data.id));
-        requireIt(m && m.station === st.id && m.id !== actor.id, "ほかの職員を選択してください。");
-        const role = z.enum(roles).parse(data.role),
-          enabled = yes.parse(data.enabled);
-        store.update(m.id, { role, enabled });
-        if (!enabled) store.logoutUser(m.id);
-        activity = "職員の権限を変更（" + (enabled ? role : "停止") + "）";
-        break;
-      }
-      case "read": {
-        u.seen = due(b).map((o) => noticeId(o, dateAt()));
-        store.update(actor.id, { profile: u });
-        return;
-      }
-      case "account": {
-        const method = z.enum(["name", "password", "recovery", "reset"]).parse(data.method);
-        if (method === "name") {
-          u.name = z.string().trim().min(1).max(70).parse(data.name);
-          store.update(actor.id, { profile: u });
-          activity = "表示名を変更";
-        } else if (method === "reset") {
-          requireIt(
-            fresh && st.demoOwner && actor.role === "管理者",
-            "デモ用事業所以外は初期化できません。",
-            403,
-          );
-          b = fresh.b;
-          store.clearDemoFiles(st.id);
-          for (const f of fresh.files) store.putFile(st.id, f.meta.id, f.body);
-          u.name = "青木 美咲";
-          u.seen = [];
-          store.update(actor.id, { profile: u });
-          demoColleagues(st.id);
-          activity = "デモ用台帳を初期化";
-        } else {
-          requireIt(
-            u.method === "パスワード" && verifyPassword(z.string().max(128).parse(data.current), actor.hash),
-            "現在のパスワードを確認してください。",
-          );
-          if (method === "recovery") {
-            result.code = (uid().match(/.{1,5}/g) || []).join("-").toUpperCase();
-            u.recoveryHash = lookup("recovery:" + result.code);
-            store.update(actor.id, { profile: u });
-            activity = "復旧コードを発行";
-          } else {
-            const pw = z.string().min(8).max(128).parse(data.password);
-            u.recoveryHash = undefined;
-            store.update(actor.id, { hash: securePassword(pw), profile: u });
-            activity = "パスワードを変更";
-          }
-        }
-        break;
-      }
-      default:
-        throw new Fail("操作を確認してください。", 404);
-    }
-    if (activity) log(b, u.name, activity);
-    store.saveOrg(st, b);
+    const notes: [string, string, string][] = [];
+    handler.run({ b, st, actor, data, files, demo, out, note: (...args) => notes.push(args) });
+    for (const args of notes) store.log(st.id, actor, ...args);
+    store.saveStation(st, b, !handler.loose);
   });
-  if (result.mail) {
-    await deliver(who.station, result.mail);
-    result.info =
-      mailReady && !store.station(who.station)?.demoOwner
-        ? "テストの結果をメール通知履歴で確認してください。"
-        : "通知内容を履歴に保存しました。外部にメールは送信していません。";
-    delete result.mail;
-  }
-  return { ...result, state: store.state(who.id, mailReady) };
+  const after = store.session(who.key);
+  return { ...out, ...(after ? { state: store.state(after) } : {}) };
 }

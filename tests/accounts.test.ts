@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { dateAt, policy, type State } from "../shared/schema";
+import { serve, type Browser } from "./browser";
+
+const temp = mkdtempSync(join(tmpdir(), "shiori-accounts-"));
+process.env.SHIORI_DATA_DIR = temp;
+process.env.SHIORI_OPERATOR_KEY = "test-operator-key";
+after(() => rmSync(temp, { recursive: true, force: true }));
+const { app, errors } = await import("../server/app");
+const { registerRoutes } = await import("../server/routes");
+registerRoutes(app);
+app.use(errors);
+
+const password = "test-pass-1";
+const signUp = (desk: Browser, name: string, email: string, more: object) =>
+  desk.json("auth/register", { name, email, password, agree: true, ...more });
+const state = (desk: Browser): Promise<State> => desk.json("state");
+async function act(desk: Browser, action: string, data: object) {
+  const { revision } = await state(desk);
+  return desk.json("action", { action, data, revision });
+}
+
+test("ログインはCookieだけで保持し、アプリ以外からの要求を受け付けない", async (t) => {
+  const open = await serve(t, app),
+    desk = open();
+  assert.deepEqual(await desk.json("bootstrap", {}), { googleId: "", authenticated: false, demo: false });
+  await desk.refused(401, "state");
+  const account = { name: "試験 管理者", email: "Cookie@example.org", password, station: "試験事業所" };
+  await desk.refused(400, "auth/register", account);
+  const r = await desk.send("auth/register", { ...account, agree: true });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("Set-Cookie")!, /^shiori_session=[\da-f]{60}; .*HttpOnly; SameSite=Lax$/);
+  assert.deepEqual(Object.keys(await r.json()).sort(), ["authenticated", "demo", "googleId"]);
+  assert.equal((await desk.send("state", undefined, { "X-Shiori-App": "" })).status, 403);
+  assert.equal((await desk.send("state", undefined, { "Sec-Fetch-Site": "cross-site" })).status, 403);
+
+  // Signing in again replaces the token, and a token no longer works after signing out.
+  const before = desk.jar.get("shiori_session")!;
+  await desk.refused(401, "auth/login", { email: account.email, password: "wrong-pass" });
+  await desk.json("auth/login", { email: "cookie@example.org", password });
+  assert.notEqual(desk.jar.get("shiori_session"), before);
+  const copy = open();
+  copy.jar.set("shiori_session", before);
+  await copy.refused(401, "state");
+  copy.jar.set("shiori_session", desk.jar.get("shiori_session")!);
+  assert.equal((await state(copy)).me.name, account.name);
+  await desk.json("auth/logout", {});
+  assert.equal(desk.jar.size, 0);
+  await copy.refused(401, "state");
+});
+
+test("事業所IDと招待リンクから参加し、役割と複数の事業所を切り替える", async (t) => {
+  const open = await serve(t, app),
+    admin = open(),
+    clerk = open(),
+    nurse = open();
+  await signUp(admin, "管理 花子", "owner@example.org", { station: "ひなた訪問看護" });
+  const s = await state(admin);
+  assert.equal(s.me.role, "事業所管理者");
+  assert.equal(s.trialEnd.slice(5), dateAt().slice(5));
+  await clerk.refused(400, "auth/register", {
+    ...{ name: "事務 太郎", email: "clerk@example.org", password, agree: true },
+    ...{ join: true, code: "WRONG" },
+  });
+  await signUp(clerk, "事務 太郎", "clerk@example.org", { join: true, code: s.code.toLowerCase() });
+  assert.equal((await state(clerk)).me.role, "事務職員");
+
+  const invitation = { name: "看護 次郎", email: "nurse@example.org", role: "看護師" };
+  const { link: first } = await act(admin, "invite.create", invitation);
+  const { invites } = await state(admin);
+  assert.ok(!("key" in invites[0]));
+  const { link } = await act(admin, "invite.renew", { id: invites[0].id });
+  const token = (path: string) => path.replace("/invite/", "");
+  await nurse.refused(404, "auth/invite", { token: token(first) });
+  assert.deepEqual(await nurse.json("auth/invite", { token: token(link) }), {
+    ...{ station: "ひなた訪問看護", known: false },
+    ...invitation,
+  });
+  await nurse.json("auth/join", { token: token(link), name: invitation.name, password, agree: true });
+  assert.equal((await state(nurse)).me.role, "看護師");
+  await open().refused(404, "auth/join", { token: token(link), password, agree: true });
+
+  // An existing account joins with its own password and can then switch practices.
+  const other = open();
+  await signUp(other, "別の 管理者", "other@example.org", { station: "みどり訪問看護" });
+  const { link: second } = await act(other, "invite.create", { email: "nurse@example.org", role: "事務職員" });
+  const joined = { token: token(second), name: "", agree: true };
+  await nurse.refused(401, "auth/join", { ...joined, password: "wrong-pass" });
+  await nurse.json("auth/join", { ...joined, password });
+  let now = await state(nurse);
+  assert.deepEqual([now.settings.name, now.me.role, now.mine.length], ["みどり訪問看護", "事務職員", 2]);
+  now = await nurse.json("enter", { station: s.station });
+  assert.deepEqual([now.settings.name, now.me.role], ["ひなた訪問看護", "看護師"]);
+  await clerk.refused(403, "enter", { station: now.mine.find((x) => x.id !== s.station)!.id });
+
+  // The last administrator cannot leave while other staff remain.
+  const { revision } = await state(admin);
+  const stay = await admin.refused(409, "action", { action: "station.leave", data: {}, revision });
+  assert.match(stay, /事業所管理者に変更/);
+  await act(clerk, "station.leave", {});
+  await clerk.refused(401, "state");
+  assert.equal((await state(admin)).members.length, 2);
+});
+
+test("復旧コードで再設定し、同意と監査のログを管理者だけが確認できる", async (t) => {
+  const open = await serve(t, app),
+    desk = open(),
+    email = "recover@example.org";
+  await signUp(desk, "復旧 花子", email, { station: "復旧試験" });
+  await desk.refused(400, "action", { action: "account.recovery", data: { current: "wrong" }, revision: 1 });
+  const { code } = await act(desk, "account.recovery", { current: password });
+  const other = open();
+  await other.refused(400, "auth/recover", { email, password: "next-pass-1", recovery: "WRONG" });
+  await other.json("auth/recover", { email, password: "next-pass-1", recovery: code.toLowerCase() });
+  await desk.refused(401, "state");
+  await other.refused(400, "auth/recover", { email, password: "next-pass-2", recovery: code });
+  await other.refused(401, "auth/login", { email, password });
+  await other.json("auth/login", { email, password: "next-pass-1" });
+
+  const consent = await other.json("log", { type: "consent" });
+  assert.deepEqual(
+    consent.rows.map((r: any) => [r.kind, r.version, r.ip]),
+    [
+      ["プライバシーポリシー", policy, "127.0.0.1"],
+      ["利用規約", policy, "127.0.0.1"],
+    ],
+  );
+  const audit = await other.json("log", { type: "audit" });
+  assert.deepEqual(
+    audit.rows.map((r: any) => r.detail),
+    ["ログイン", "復旧コードでパスワードを再設定", "復旧コードを発行", "事業所を登録"],
+  );
+  const clerk = open();
+  await signUp(clerk, "事務 太郎", "viewer@example.org", { join: true, code: (await state(other)).code });
+  await clerk.refused(403, "log", { type: "audit" });
+  await clerk.refused(403, "ticket", { type: "backup" });
+});
+
+test("デモはブラウザごとに分かれ、初期化しても登録した事業所に影響しない", async (t) => {
+  const open = await serve(t, app),
+    a = open(),
+    b = open();
+  for (const desk of [a, b]) await desk.json("auth/demo", {});
+  const [mine, theirs] = [await state(a), await state(b)];
+  assert.notEqual(mine.station, theirs.station);
+  assert.deepEqual([mine.demo, mine.patients.length, mine.members.length], [true, 8, 3]);
+  await act(a, "patient.delete", { ids: mine.patients.slice(0, 3).map((p) => p.id) });
+  await a.json("auth/logout", {});
+  await a.json("auth/demo", {});
+  const kept = await state(a);
+  assert.equal(kept.station, mine.station);
+  assert.equal(kept.patients.filter((p) => !p.deleted).length, 5);
+  await act(a, "demo.reset", {});
+  assert.equal((await state(a)).patients.filter((p) => !p.deleted).length, 8);
+  assert.deepEqual((await state(b)).patients, theirs.patients);
+  const { link } = await act(a, "invite.create", { email: "guest@example.org", role: "看護師" });
+  assert.match(await b.refused(400, "auth/invite", { token: link.replace("/invite/", "") }), /デモ/);
+});
+
+test("問い合わせとフィードバックを運営者だけが確認し、お知らせを配信できる", async (t) => {
+  const open = await serve(t, app),
+    desk = open(),
+    visitor = open();
+  const { number } = await visitor.json("contact", {
+    name: "相談者",
+    email: "visitor@example.org",
+    body: "架空の相談です。",
+  });
+  assert.match(number, /^[\dA-F]{9}$/);
+  await visitor.refused(401, "feedback", { kind: "機能要望", subject: "件名", body: "内容" });
+  await signUp(desk, "送信 花子", "feedback@example.org", { station: "送信試験" });
+  await desk.json("feedback", { kind: "機能要望", subject: "件名", body: "架空の要望です。" });
+  await visitor.refused(401, "operator", { key: "wrong", action: "open" });
+  const key = process.env.SHIORI_OPERATOR_KEY!;
+  const { contacts } = await visitor.json("operator", { key, action: "open" });
+  assert.deepEqual(contacts.map((c: any) => c.name).sort(), ["相談者", "送信 花子"]);
+  await visitor.json("operator", { key, action: "notice", title: "点検のお知らせ", body: "架空のお知らせです。" });
+  const [notice] = (await state(desk)).notices;
+  assert.equal(notice.title, "点検のお知らせ");
+  await visitor.json("operator", { key, action: "remove", id: notice.id });
+  assert.deepEqual((await state(desk)).notices, []);
+});
