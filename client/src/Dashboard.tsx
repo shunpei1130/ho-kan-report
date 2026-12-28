@@ -1,6 +1,8 @@
 import { ArrowRight, ClipboardList, FilePlus2, Mail, UserPlus } from "lucide-react";
 import { kindOf, longDate, tiers, type Order } from "@shared/schema";
 import { A, PageTitle, Panel, StatusTag, useDesk } from "./ui";
+import { RenewalSummary } from "./Renewals";
+import { isPending, workload } from "@shared/billing";
 
 export const count = (n: number, unit: string) => n.toLocaleString("ja-JP") + unit;
 export const quota = (used: number, max: number, unit: string) =>
@@ -57,7 +59,7 @@ const guide = [
   ["指示書の登録", "患者と種類、開始日を選ぶと、終了日が自動で入ります。原本の写真やPDFも一緒に保存できます。"],
   ["指示書の管理", "期限が近い順に並びます。「期限間近」は残り30日以内、「期限切れ」は終了日を過ぎた指示書です。"],
   ["依頼文の作成", "患者とテンプレートを選ぶと文面が入ります。作成した依頼文はPDFで保存できます。"],
-  ["計画・退会", "プランの確認と変更は「プラン管理」、事業所の退会は「マスタ設定」の一番下から行います。"],
+  ["契約・退会", "料金、申込、入金の確認は「プラン管理」、事業所の退会は「マスタ設定」の一番下から行います。"],
 ];
 export function Dashboard() {
   const { s, status, manage } = useDesk();
@@ -74,6 +76,7 @@ export function Dashboard() {
   return (
     <>
       <PageTitle title="ダッシュボード" />
+      <RenewalSummary />
       <div className="stats">
         <A to="/patients" className="stat">
           <span>登録患者数</span>
@@ -143,7 +146,7 @@ export function Dashboard() {
               <p className="muted">残り30日以内の指示書はありません。</p>
             )}
           </Panel>
-          <Panel title="まずはここから">
+          <Panel title="個別管理の練習" desc="以下の操作は架空の患者と書類でお試しください。">
             <ol className="steps">
               {steps.map(([title, text, to, label], i) => (
                 <li key={title}>
@@ -167,19 +170,30 @@ export function Dashboard() {
                 <span>プラン</span>
                 <b>{tier.name}</b>
               </div>
+              <Meter name="チェック表の対応中" used={workload(s.batches)} max={tier.patients} unit="名" />
               <Meter name="登録患者数" used={s.usage.patients} max={tier.patients} unit="名" />
               <Meter name="今月の指示書作成" used={s.usage.orders} max={tier.orders} unit="件" />
               <A className="btn sm-btn" to="/plan">
                 プラン管理を見る
               </A>
-              {manage && !s.demo && (
+              {manage && !s.demo && (!s.managedBilling || s.billing?.offer || s.billing?.invoices.length) ? (
                 <A className="btn primary sm-btn" to="/plan">
-                  {s.interest ? "事前申込の内容を見る" : "有料利用の事前申込"}
+                  {s.billing?.invoices.some((v) => isPending(v, s.today))
+                    ? "振込先と期限を確認"
+                    : s.paidThrough
+                      ? "利用期限と領収書を見る"
+                      : s.billing?.offer
+                        ? "有料利用の申込・見送り"
+                        : s.managedBilling
+                          ? "請求履歴を見る"
+                          : s.interest
+                            ? "事前申込の内容を見る"
+                            : "有料利用の事前申込"}
                 </A>
-              )}
+              ) : null}
             </div>
           </Panel>
-          <Panel title="クイックアクション">
+          <Panel title="クイックアクション" desc="架空データ専用です。">
             <div className="quick">
               {(
                 [

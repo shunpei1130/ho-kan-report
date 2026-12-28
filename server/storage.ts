@@ -13,6 +13,9 @@ import {
   stages,
   type SalesRecord,
   type Customer,
+  type BillingConfig,
+  type BillingView,
+  type Ledger,
   branches,
   consents,
   dateAt,
@@ -95,6 +98,9 @@ function connect(source: string | Buffer) {
       "CREATE TABLE IF NOT EXISTS consents(id INTEGER PRIMARY KEY AUTOINCREMENT,station TEXT NOT NULL,data BLOB NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS notices(id TEXT PRIMARY KEY,data BLOB NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS sales(station TEXT PRIMARY KEY REFERENCES stations(id) ON DELETE CASCADE,data BLOB NOT NULL);" +
+      // Accounting records must not be cascade-deleted with a closed practice's working data.
+      "CREATE TABLE IF NOT EXISTS billing_config(slot INTEGER PRIMARY KEY,data BLOB NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS billing_ledgers(station TEXT PRIMARY KEY,data BLOB NOT NULL);" +
       "CREATE INDEX IF NOT EXISTS station_members ON memberships(station);CREATE INDEX IF NOT EXISTS org_branches ON branches(org);" +
       "CREATE INDEX IF NOT EXISTS audit_station ON audit(station);CREATE INDEX IF NOT EXISTS consent_station ON consents(station);",
   );
@@ -192,7 +198,18 @@ export type Person = Profile & { recoveryHash?: string };
 // The person behind a request, together with the practice open in that browser.
 export type Actor = { id: string; name: string; station: string; role: Role; key: string };
 export const profile = (user: User) => read<Person>("u/" + user.id, user.profile);
-export const book = (station: Org) => normalizeBook(read("s/" + station.id, station.data));
+export function book(station: Org) {
+  const b = normalizeBook(read("s/" + station.id, station.data));
+  // Old self-selected test tiers never represented money. Preserve the trial and all records,
+  // but never treat a simulated plan as an open-ended paid entitlement.
+  if (!station.demoOwner && b.settings.tier && !b.paidThrough) {
+    b.settings.tier = 0;
+    b.settings.cycle = "月払い";
+    delete b.cancelOn;
+    delete b.trialUntil;
+  }
+  return b;
+}
 const cHash = (c: string) => lookup("code:" + c.replace(/[-\s]/g, "").toUpperCase());
 const loginKey = (email: string) => lookup("email:" + email.trim().toLowerCase());
 // The previous release only knows these three names and reads them from the users table.
@@ -516,7 +533,17 @@ export const store = {
     for (const m of people) this.leave(m.user, m.station);
     for (const table of [originals, audit, consents, branches])
       database().delete(table).where(inArray(table.station, gone)).run();
-    for (const id of gone) connection().sql.prepare("DELETE FROM sales WHERE station=?").run(id);
+    for (const id of gone) {
+      connection().sql.prepare("DELETE FROM sales WHERE station=?").run(id);
+      const ledger = this.ledger(id);
+      if (ledger) {
+        ledger.account = "";
+        ledger.config = 0;
+        // Keep cohort counts without keeping contact details from unpaid, abandoned orders.
+        for (const v of ledger.invoices) if (!v.paid) v.name = v.email = v.buyer = "";
+        this.putLedger(ledger);
+      }
+    }
     database().delete(stations).where(inArray(stations.id, gone)).run();
     const used = database().select({ org: branches.org }).from(branches);
     database().delete(organizations).where(notInArray(organizations.id, used)).run();
@@ -592,6 +619,48 @@ export const store = {
     );
   },
   // ---- Messages to and from the operator ----
+  billingConfig(): BillingConfig | undefined {
+    const data = connection().sql.prepare("SELECT data FROM billing_config WHERE slot=1").pluck().get() as
+      Buffer | undefined;
+    return data && read<BillingConfig>("issuer", data);
+  },
+  putConfig(v: BillingConfig) {
+    connection()
+      .sql.prepare(
+        "INSERT INTO billing_config(slot,data) VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET data=excluded.data",
+      )
+      .run(seal("issuer", v));
+  },
+  ledger(id: string): Ledger | undefined {
+    const data = connection().sql.prepare("SELECT data FROM billing_ledgers WHERE station=?").pluck().get(id) as
+      Buffer | undefined;
+    return data && read<Ledger>("billing/" + id, data);
+  },
+  ledgers(): Ledger[] {
+    const rows = connection().sql.prepare("SELECT station,data FROM billing_ledgers").all() as {
+      station: string;
+      data: Buffer;
+    }[];
+    return rows.map((r) => read<Ledger>("billing/" + r.station, r.data));
+  },
+  putLedger(v: Ledger) {
+    connection()
+      .sql.prepare(
+        "INSERT INTO billing_ledgers(station,data) VALUES(?,?) ON CONFLICT(station) DO UPDATE SET data=excluded.data",
+      )
+      .run(v.station, seal("billing/" + v.station, v));
+  },
+  billingView(actor: Actor, existing?: Ledger): BillingView | undefined {
+    if (!isAdmin(actor.role)) return;
+    const l = existing ?? this.ledger(actor.station);
+    if (!l || l.station !== actor.station || l.account !== actor.id) return;
+    const config = this.billingConfig();
+    const offer =
+      config && config.version === l.config
+        ? { seller: config.seller, version: config.version, seen: !!l.seenAt }
+        : undefined;
+    return { offer, declined: l.declined, invoices: l.invoices };
+  },
   sales(id: string): SalesRecord {
     const data = connection().sql.prepare("SELECT data FROM sales WHERE station=?").pluck().get(id) as
       Buffer | undefined;
@@ -616,11 +685,15 @@ export const store = {
       const b = book(st);
       if (b.closed) continue;
       const { interest, stage = stages[0], memo = "", version = 0, lastDay = "" } = this.sales(st.id);
-      const admin = this.members(st.id).find((m) => m.enabled && isAdmin(m.role));
+      const admins = this.members(st.id)
+        .filter((m) => m.enabled && isAdmin(m.role))
+        .map(({ id, name, email }) => ({ id, name, email }));
+      const admin = admins[0];
       let last = lastDay || b.createdAt,
         logins = 0;
       for (const row of database().select({ data: audit.data }).from(audit).where(eq(audit.station, st.id)).all()) {
         const item = read<AuditItem>("a/" + st.id, row.data);
+        if (item.user === "operator") continue;
         if (item.action === "ログイン") logins++;
         if (item.at.slice(0, 10) > last) last = item.at.slice(0, 10);
       }
@@ -630,9 +703,14 @@ export const store = {
         name: b.settings.name,
         contact: interest?.name ?? admin?.name ?? "",
         email: interest?.email ?? admin?.email ?? "",
+        admins,
+        batchDays: b.batchUse?.days ?? 0,
+        workConfirmed: b.workConfirmed,
         created: b.createdAt,
         trial: b.trialEnd,
-        plan: tiers[b.settings.tier].name,
+        plan:
+          tiers[b.settings.tier].name +
+          (readOnly(b) ? "（期間終了）" : b.paidThrough ? "（" + b.paidThrough + "まで）" : ""),
         logins,
         last,
         patients: counts.patients,
@@ -733,9 +811,15 @@ export const store = {
     const mine = this.openStations(actor.id);
     const { saved: _saved, ...org } = this.org(st.id);
     const sales = st.demoOwner ? {} : this.sales(st.id);
+    const ledger = admin && !st.demoOwner ? this.ledger(st.id) : undefined;
     if (!st.demoOwner && sales.lastDay !== today) this.putSales(st.id, { ...sales, lastDay: today });
     return {
       interest: admin ? sales.interest : undefined,
+      billing: ledger ? this.billingView(actor, ledger) : undefined,
+      managedBilling: !!ledger,
+      paidThrough: b.paidThrough,
+      batches: b.batches ?? [],
+      workConfirmed: admin ? b.workConfirmed : undefined,
       settings: b.settings,
       code: admin ? b.code : "",
       createdAt: b.createdAt,

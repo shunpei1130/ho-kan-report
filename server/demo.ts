@@ -47,7 +47,8 @@ export function newBook(name: string, manager = "", email = ""): Book {
     requests: [],
     invites: [],
     backups: [],
-    trialEnd: shift(today, trialDays),
+    // The day of registration counts as the first day. The cut-off is inclusive, in Japan time.
+    trialEnd: shift(today, trialDays - 1),
     planStart: today,
     letters: [],
     history: [],
@@ -142,6 +143,12 @@ export function seed() {
     tier: 1,
   });
   b.planStart = daysIn(-20);
+  b.batches = [
+    { due: daysIn(-1), open: 0, sent: 1, done: 3 },
+    { due: daysIn(3), open: 2, sent: 2, done: 0 },
+    { due: daysIn(10), open: 1, sent: 0, done: 1 },
+  ];
+  b.batchUse = undefined;
   b.patients = people.map(([name, kana, birth, sex, status, family, relation], i): Patient => {
     const [last, first] = splitName(name),
       [lastKana, firstKana] = splitName(kana);

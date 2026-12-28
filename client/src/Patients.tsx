@@ -167,7 +167,7 @@ export function PatientList() {
   };
   return (
     <>
-      <PageTitle title="患者管理" desc="患者の登録・検索・管理を行います。">
+      <PageTitle title="患者管理" desc="練習用の画面です。登録できるのは架空の患者だけです。">
         {can && <NewButton to="/patients/new" text="新規患者登録" />}
       </PageTitle>
       <Message text={error} bad />
@@ -525,7 +525,11 @@ function PatientEditor({ old }: { old?: Patient }) {
   const back: [string, string] = old ? ["/patients/" + old.id, old.name] : ["/patients", "患者管理"];
   return (
     <>
-      <PageTitle title={old ? "患者情報の編集" : "新規患者登録"} back={back} />
+      <PageTitle
+        title={old ? "患者情報の編集" : "新規患者登録"}
+        back={back}
+        desc="架空のデータ専用です。実在する患者の情報や書類を入力・送信しないでください。"
+      />
       {!old && s.usage.patients >= max && (
         <Advice
           list={[
@@ -561,7 +565,7 @@ function PatientEditor({ old }: { old?: Patient }) {
             </button>
           </div>
           <div className="method-body">
-            <p>指示書・保険証等の写真を撮る、またはPDFを選択すると、AIが内容を読み取って入力欄に反映します。</p>
+            <p>架空の指示書や保険証の写真・PDFから、読み取った内容を入力欄に反映できます。</p>
             {method === "read" && (
               <Reader mode="patient" setBusy={setBusy} apply={(r) => change(fill(v, r as Partial<PatientInput>))} />
             )}

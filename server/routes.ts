@@ -20,8 +20,10 @@ import {
 } from "@shared/schema";
 import { csvText, ordersCsv, patientsCsv, sampleCsv, templatesCsv } from "@shared/csv";
 import { command } from "./actions";
+import { openedOffer, operateBilling } from "./billing";
+import { isPaid, isPending } from "@shared/billing";
 import { newBook, openDemo } from "./demo";
-import { openOriginal, preview, renderLetter, sample, scanUploads, suffixOf } from "./files";
+import { openOriginal, preview, renderLetter, renderBill, sample, scanUploads, suffixOf } from "./files";
 import { summarize } from "./language";
 import { requireOcr } from "./plans";
 import {
@@ -322,9 +324,34 @@ async function buildFile(actor: Actor, input: any): Promise<Bundle> {
   const note = (action: string, target: string, detail: string) =>
     store.log(actor.station, actor, action, target, detail);
   const type = z
-    .enum(["letter", "original", "patients", "orders", "templates", "sample", "audit", "consent", "csv", "backup"])
+    .enum([
+      "letter",
+      "original",
+      "patients",
+      "orders",
+      "templates",
+      "sample",
+      "audit",
+      "consent",
+      "csv",
+      "backup",
+      "invoice",
+      "receipt",
+    ])
     .parse(input.type);
   // Download names never contain a patient's name or the name of an uploaded file.
+  if (type === "invoice" || type === "receipt") {
+    const id = idSchema.parse(input.id);
+    const v = store.billingView(actor)?.invoices.find((item) => item.id === id);
+    requireIt(v && (isPaid(v) || (type === "invoice" && isPending(v, now))), "有効な書類が見つかりません。", 404);
+    const file = await renderBill(v, type === "receipt");
+    note("出力", "プラン", (type === "receipt" ? "領収書" : "請求書") + "PDFを出力：" + v.id);
+    return {
+      bytes: Buffer.from(file.data, "base64"),
+      name: "shiori-" + type + "-" + v.id.toLowerCase() + ".pdf",
+      mime: "application/pdf",
+    };
+  }
   if (type === "letter") {
     const r = b.requests.find((x) => x.id === idSchema.parse(input.id) && !x.deleted);
     requireIt(r, "依頼文は見つかりません。", 404);
@@ -478,6 +505,12 @@ export function registerRoutes(app: Express) {
   app.get("/api/state", (req, res) => {
     res.json(store.state(current(req)));
   });
+  app.post("/api/offer-view", (req, res) => {
+    const actor = admin(req);
+    limited("offer-view:" + actor.id, 24);
+    store.atomic(() => openedOffer(actor, req.body));
+    res.json({ ok: true });
+  });
   app.post("/api/enter", (req, res) => {
     const actor = current(req),
       station = idSchema.parse(req.body?.station);
@@ -494,6 +527,7 @@ export function registerRoutes(app: Express) {
       body = req.body || {};
     limited("action:" + actor.id, 150);
     if (/^account\./.test(body.action)) limited("account:" + actor.id, 16);
+    if (body.action === "plan.order") limited("order:" + actor.id, 10);
     if (body.action === "account.consent") body.data = { ip: address(req) };
     res.json(await command(actor, body));
   });
@@ -518,10 +552,12 @@ export function registerRoutes(app: Express) {
     const result = await scanUploads(req.body.files, mode);
     // Reading takes time, so check again and count only successful readings.
     store.atomic(() => {
-      current(req);
+      const who = current(req);
+      requireIt(who.station === actor.station && mayEdit(who.role), "利用中の事業所と権限を確認してください。", 403);
       const st = store.station(actor.station)!,
         fresh = book(st),
         month = dateAt().slice(0, 7);
+      requireIt(!readOnly(fresh), "閲覧のみの期間は読み取りを利用できません。", 403);
       requireOcr(fresh);
       fresh.ocr = { month, count: (fresh.ocr?.month === month ? fresh.ocr.count : 0) + 1 };
       store.saveStation(st, fresh, false);
@@ -576,13 +612,20 @@ export function registerRoutes(app: Express) {
     const input = z
       .object({
         key: z.string().max(200),
-        action: z.enum(["open", "notice", "remove", "erase", "sales"]),
+        action: z.enum(["open", "notice", "remove", "erase", "sales", "issuer", "offer", "receive", "refund"]),
         title: z.string().trim().max(150).default(""),
         body: z.string().trim().max(4000).default(""),
         id: z.string().max(80).default(""),
       })
       .parse(req.body);
     requireIt(lookup("operator:" + input.key) === lookup("operator:" + secret), "運営者キーを確認してください。", 401);
+    if (
+      input.action === "issuer" ||
+      input.action === "offer" ||
+      input.action === "receive" ||
+      input.action === "refund"
+    )
+      operateBilling(input.action, req.body);
     if (input.action === "sales") {
       const v = z
         .object({
@@ -606,7 +649,13 @@ export function registerRoutes(app: Express) {
           .regex(/^[\dA-F]{9}$/, "受付番号を確認してください。")
           .parse(input.id),
       );
-    res.json({ customers: store.customers(), contacts: store.contacts(), notices: store.notices() });
+    res.json({
+      customers: store.customers(),
+      contacts: store.contacts(),
+      notices: store.notices(),
+      config: store.billingConfig(),
+      ledgers: store.ledgers(),
+    });
   });
   app.use("/api", (_req, res) => {
     res.status(404).json({ message: "この操作は見つかりません。" });

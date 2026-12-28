@@ -43,7 +43,11 @@ test("事前申込は管理者のみ、課金やプラン変更を伴わず、�
     data = { tier: 1, cycle: "年払い", price: 1, agree: true };
   for (const member of [demo, staff])
     await member.refused(403, "action", { action, data, revision: (await state(member)).revision });
-  await owner.refused(400, "action", { action, data: { ...data, agree: false }, revision: (await state(owner)).revision });
+  await owner.refused(400, "action", {
+    action,
+    data: { ...data, agree: false },
+    revision: (await state(owner)).revision,
+  });
   await act(owner, action, data);
   const now = await state(owner);
   assert.equal(now.interest?.price, 9408);
@@ -114,7 +118,7 @@ test("事業所IDと招待リンクから参加し、役割と複数の事業所
   await signUp(admin, "管理 花子", "owner@example.org", { station: "ひなた訪問看護" });
   const s = await state(admin);
   assert.equal(s.me.role, "事業所管理者");
-  assert.equal(s.trialEnd, shift(dateAt(), 30));
+  assert.equal(s.trialEnd, shift(dateAt(), 29));
   await clerk.refused(400, "auth/register", {
     ...{ name: "事務 太郎", email: "clerk@example.org", password, agree: true },
     ...{ join: true, code: "WRONG" },

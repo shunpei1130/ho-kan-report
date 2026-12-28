@@ -293,6 +293,118 @@ html:has(.desk) {
 .sales-applied {
   color: #006c60;
 }
+/* Billing, collection and renewal tracking use the same form and panel components. */
+.bill,
+.bill-row,
+.bill-total > *,
+.bill-fields dd,
+.bill-two > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bill-total {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  color: var(--teal-strong);
+  background: var(--mint);
+  border-radius: 10px;
+}
+.bill-total > :last-child {
+  text-align: right;
+}
+.bill-total small {
+  display: block;
+  color: #3c6466;
+  font-size: 12px;
+}
+.bill-total strong {
+  display: block;
+  font-size: 24px;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.bill-row {
+  border-top: 1px solid var(--line);
+  padding: 17px 0;
+}
+.bill-row:last-child {
+  padding-bottom: 0;
+}
+.bill-fields {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  align-items: start;
+  gap: 10px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.bill-fields dt {
+  color: var(--muted);
+}
+.bill-terms,
+.batch-preview {
+  background: var(--subtle);
+  padding: 14px 16px;
+  border-radius: 9px;
+  line-height: 1.8;
+  font-size: 13px;
+}
+.bill-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.batch-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(136px, 0.55fr) minmax(240px, 1fr) minmax(254px, auto);
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.batch-row .tag {
+  align-self: flex-start;
+}
+.batch-row > .inline {
+  justify-content: flex-end;
+  gap: 11px;
+}
+.batch-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.batch-row .batch-counts > div {
+  display: grid;
+  justify-items: center;
+  border-left: 1px solid var(--line);
+}
+.batch-counts small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.batch-counts b {
+  font-size: 17px;
+}
+.batch-preview {
+  max-height: 192px;
+  overflow: auto;
+}
+.batch-preview p + p {
+  margin-top: 6px;
+}
+@media (min-width: 991px) and (max-width: 1060px), (max-width: 815px) {
+  .batch-row {
+    grid-template-columns: 0.7fr 1.3fr;
+  }
+  .batch-row > .inline {
+    grid-column: 1 / -1;
+  }
+}
 @media (max-width: 640px) {
   .sales-counts {
     grid-template-columns: repeat(2, 1fr);
@@ -302,6 +414,65 @@ html:has(.desk) {
   }
   .customer .inline > b {
     width: 100%;
+  }
+  .bill-two,
+  .batch-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bill-total {
+    flex-wrap: wrap;
+    padding: 13px 14px;
+    gap: 8px;
+  }
+  .bill-total > :last-child {
+    text-align: left;
+  }
+  .bill-total strong {
+    font-size: 22px;
+  }
+  .bill-fields {
+    grid-template-columns: 6em minmax(0, 1fr);
+    font-size: 13px;
+  }
+  .batch-row {
+    gap: 14px;
+    padding-top: 18px;
+  }
+  .batch-row > .stack {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .batch-row .batch-counts > div:first-child {
+    border-left: 0;
+  }
+  .batch-counts {
+    gap: 8px;
+  }
+  .batch-row > .inline {
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .batch-row button {
+    min-height: 38px;
+  }
+  .tabs.renewal-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .renewal-tabs button {
+    padding: 9px 1px;
+    font-size: 12px;
+  }
+}
+@media (max-width: 355px) {
+  .tabs.renewal-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  form .batch-counts {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .page-title {

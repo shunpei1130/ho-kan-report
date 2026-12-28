@@ -4,6 +4,8 @@ import { longStamp, tiers, stages, dateAt, type Customer, type Notice } from "@s
 import { rpc } from "@/lib/queryClient";
 import { A, Area, Confirm, Message, Modal, Panel, Spinner, Text, useWork, Wordmark } from "./ui";
 import { PasswordInput } from "./Entry";
+import { Access, Collections, type Office, type Operate } from "./Collections";
+import { isPaid, isPending } from "@shared/billing";
 import "./public.css";
 
 type Letter = {
@@ -16,26 +18,52 @@ type Letter = {
   subject?: string;
   station?: string;
 };
-type Desk = { contacts: Letter[]; notices: Notice[]; customers: Customer[] };
+type Desk = Office & { contacts: Letter[]; notices: Notice[]; customers: Customer[] };
 function Sales({
   rows,
   refresh,
   save,
+  office,
+  update,
 }: {
   rows: Customer[];
   refresh: () => void;
   save: (row: Customer) => Promise<void>;
+  office: Office;
+  update: Operate;
 }) {
   const [filter, setFilter] = useState("全事業所"),
     [q, setQ] = useState(""),
     [edit, setEdit] = useState<Customer | null>(null),
     work = useWork();
-  const shown = rows.filter(
-    (r) =>
-      (filter === "全事業所" ||
-        (filter === "申込あり" ? !!r.interest : filter === "未申込" ? !r.interest : r.stage === filter)) &&
-      [r.name, r.contact, r.email].join(" ").toLowerCase().includes(q.trim().toLowerCase()),
-  );
+  const shown = rows.filter((r) => {
+    const l = office.ledgers.find((v) => v.station === r.id);
+    if (
+      ![r.name, r.contact, r.email, ...r.admins.map((v) => v.email)]
+        .join(" ")
+        .toLowerCase()
+        .includes(q.trim().toLowerCase())
+    )
+      return false;
+    switch (filter) {
+      case "全事業所":
+        return true;
+      case "事前申込あり":
+        return !!r.interest;
+      case "実務利用の回答あり":
+        return r.workConfirmed;
+      case "未案内":
+        return !l;
+      case "入金待ち":
+        return l?.invoices.some((v) => isPending(v, dateAt()));
+      case "入金あり":
+        return l?.invoices.some(isPaid);
+      case "見送り":
+        return !!l?.declined;
+      default:
+        return r.stage === filter;
+    }
+  });
   const applied = rows.filter((r) => r.interest).length;
   return (
     <Panel
@@ -72,7 +100,16 @@ function Sales({
             onChange={(e) => setQ(e.target.value)}
           />
           <select aria-label="申込・対応状況で絞り込み" value={filter} onChange={(e) => setFilter(e.target.value)}>
-            {["全事業所", "申込あり", "未申込", ...stages].map((f) => (
+            {[
+              "全事業所",
+              "事前申込あり",
+              "実務利用の回答あり",
+              "未案内",
+              "入金待ち",
+              "入金あり",
+              "見送り",
+              ...stages,
+            ].map((f) => (
               <option key={f}>{f}</option>
             ))}
           </select>
@@ -102,10 +139,11 @@ function Sales({
             </p>
             <p className="muted">
               登録 {r.created} ・ 無料期限 {r.trial}
-              {r.trial < dateAt() ? "（終了）" : ""} ・ 検証版：{r.plan}
+              {r.trial < dateAt() ? "（終了）" : ""} ・ {r.plan}
             </p>
             <p className="sales-metrics">
-              ログイン {r.logins}回　患者 {r.patients}名　指示書 {r.orders}件　OCR {r.ocr}回　最終利用 {r.last}
+              更新チェック表の保存 {r.batchDays}日　{r.workConfirmed && <b>実務利用の回答あり　</b>}ログイン {r.logins}
+              回　患者 {r.patients}名　指示書 {r.orders}件　OCR {r.ocr}回　最終利用 {r.last}
             </p>
             {r.interest ? (
               <p className="sales-applied">
@@ -118,6 +156,7 @@ function Sales({
               <p className="muted">事前申込なし</p>
             )}
             {r.memo && <p className="prose">営業メモ：{r.memo}</p>}
+            <Access customer={r} office={office} update={update} />
           </article>
         ))}
       </div>
@@ -176,6 +215,11 @@ export function Operator() {
     [erasing, setErasing] = useState<Letter | null>(null),
     [done, setDone] = useState("");
   const { working, error, run } = useWork();
+  const update: Operate = async (params, message) => {
+    setDone("");
+    setDesk(await rpc<Desk>("/operator", { key, ...params }));
+    setDone(message);
+  };
   const send = (action: string, extra: object = {}, message = "") =>
     run(async () => {
       setDone("");
@@ -232,8 +276,11 @@ export function Operator() {
       </div>
       <Message text={done} />
       <Message text={error} bad />
+      <Collections office={desk} update={update} />
       <Sales
         rows={desk.customers}
+        office={desk}
+        update={update}
         refresh={() => send("open")}
         save={async ({ id, version, stage, memo }) => {
           setDesk(await rpc<Desk>("/operator", { key, action: "sales", id, version, stage, memo }));

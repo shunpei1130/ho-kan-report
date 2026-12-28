@@ -243,7 +243,7 @@ export function Register({ session, enter }: EntryProps) {
   return (
     <Page
       title="新規登録"
-      desc={`登録から${trialDays}日間、患者${tiers[0].patients}名まで無料で使えます。`}
+      desc={`登録から${trialDays}日間、患者${tiers[0].patients}名まで無料です。実務には作業期限と集計人数だけを使えます。自動課金はありません。`}
       foot={<DemoLink enter={enter} />}
     >
       <form className="stack" onSubmit={submit} noValidate>
@@ -286,7 +286,12 @@ export function Register({ session, enter }: EntryProps) {
           />
         )}
         <Text title="氏名" req maxLength={70} autoComplete="name" placeholder="例：青葉 みどり" {...put("name")} />
-        <Text {...mailField} autoComplete="username" {...put("email")} />
+        <Text
+          {...mailField}
+          autoComplete="username"
+          hint="ご担当者の業務用メールアドレスを入力してください。"
+          {...put("email")}
+        />
         <PasswordInput title="パスワード" autoComplete="new-password" hint="8文字以上" {...put("password")} />
         <Agreement
           value={agree}

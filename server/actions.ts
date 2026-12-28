@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   assignableRoles,
+  batchInput,
   cautions,
   dateAt,
   inviteInput,
@@ -52,6 +53,8 @@ import {
 import { addColleagues, newBook, seed } from "./demo";
 import { inspect, type Binary } from "./files";
 import { applyPromo, changeCancellation, requireOrders, requirePatients, selectPlan } from "./plans";
+import { decline, issue, withdrawInvoice } from "./billing";
+import { isPending, workload } from "@shared/billing";
 
 const idText = z.string().min(1).max(80);
 const idList = z.array(idText).min(1, "対象を選択してください。").max(500);
@@ -601,6 +604,12 @@ const handlers: Record<string, Handler> = {
     always: true,
     run({ b, st, actor, out }) {
       requireIt(!st.demoOwner, "デモでは退会できません。");
+      const billing = store.ledger(st.id);
+      requireIt(
+        billing?.account !== actor.id || !billing.invoices.some((i) => isPending(i, dateAt())),
+        "入金待ちの請求書があります。振込前なら申込を取り消し、振込済みなら入金確認をお待ちください。",
+        409,
+      );
       const others = store.members(st.id).filter((m) => m.id !== actor.id && m.enabled);
       requireIt(
         !others.length || !isAdmin(actor.role) || others.some((m) => isAdmin(m.role)),
@@ -719,6 +728,119 @@ const handlers: Record<string, Handler> = {
       note("更新", "事業所", "事業所名を「" + name + "」に変更");
     },
   },
+  "batch.save": {
+    who: "edit",
+    run({ b, data, st, note, actor }) {
+      requireIt(
+        st.demoOwner || profile(store.user(actor.id)!).version === policy,
+        "アカウント画面で最新の利用規約とプライバシーポリシーに同意してください。",
+        409,
+      );
+      const { mode, version, rows } = z
+        .strictObject({
+          mode: z.enum(["add", "edit", "csv"]),
+          version: z.number().int(),
+          rows: z.array(batchInput).min(1).max(400),
+        })
+        .parse(data);
+      requireIt(version === st.version, "別の操作がありました。一度閉じ、最新の集計からやり直してください。", 409);
+      requireIt(
+        (mode === "csv" || rows.length === 1) && new Set(rows.map((r) => r.due)).size === rows.length,
+        "作業期限は1日につき1行にまとめてください。",
+      );
+      const previous = b.batches ?? [];
+      const current = new Map(previous.map((r) => [r.due, r]));
+      if (mode === "add")
+        requireIt(!current.has(rows[0].due), "この期限は登録済みです。一覧から修正してください。", 409);
+      if (mode === "edit") requireIt(current.has(rows[0].due), "作業期限が見つかりません。", 404);
+      for (const row of rows) current.set(row.due, row);
+      const next = Array.from(current.values()).sort((a, b) => a.due.localeCompare(b.due));
+      requireIt(next.length <= 2000, "作業期限は2,000行までです。CSVを保存してから完了分を整理してください。", 409);
+      const limit = tiers[b.settings.tier].patients;
+      requireIt(
+        workload(next) <= Math.max(limit, workload(previous)),
+        "対応中の上限は" + limit + "名です。未依頼と返送待ちの合計かプランをご確認ください。",
+        409,
+      );
+      b.batches = next;
+      const today = dateAt(),
+        use = b.batchUse;
+      if (!use || use.last !== today)
+        b.batchUse = { first: use?.first ?? today, last: today, days: (use?.days ?? 0) + 1 };
+      if (!use && !st.demoOwner) {
+        const ledger = store.ledger(st.id);
+        if (ledger) {
+          ledger.firstUse = today;
+          store.putLedger(ledger);
+        }
+      }
+      note(
+        mode === "add" ? "登録" : mode === "csv" ? "取り込み" : "更新",
+        "その他",
+        "更新チェック表を保存（" + rows.length + "行）",
+      );
+    },
+  },
+  "batch.remove": {
+    who: "delete",
+    run({ b, data, st, note }) {
+      const { due, version } = z.strictObject({ due: z.string().length(10), version: z.number().int() }).parse(data);
+      requireIt(st.version === version, "内容が変わりました。最新の集計をご確認ください。", 409);
+      requireIt(
+        b.batches?.some((r) => r.due === due),
+        "作業期限が見つかりません。",
+        404,
+      );
+      b.batches = b.batches!.filter((r) => r.due !== due);
+      note("削除", "その他", "更新チェック表の集計を削除（" + due + "）");
+    },
+  },
+  "batch.confirm": {
+    who: "admin",
+    always: true,
+    run({ b, st, actor, data, note }) {
+      const { used, station } = z.strictObject({ used: z.boolean(), station: idText }).parse(data);
+      requireIt(!st.demoOwner && b.batchUse && station === st.id, "保存済みの事業所でのみ回答できます。", 409);
+      requireIt(
+        profile(store.user(actor.id)!).version === policy,
+        "アカウント画面で最新の利用規約に同意してください。",
+        409,
+      );
+      b.workConfirmed = used;
+      const ledger = store.ledger(st.id);
+      if (ledger) {
+        ledger.workConfirmed = used;
+        store.putLedger(ledger);
+      }
+      note("更新", "その他", used ? "更新チェック表の実務利用を回答" : "更新チェック表の実務利用の回答を取り消し");
+    },
+  },
+  "plan.order": {
+    who: "admin",
+    always: true,
+    run({ st, b, actor, data, note, out }) {
+      requireIt(!st.demoOwner, "デモでは有料利用を申し込めません。", 403);
+      const invoice = issue(actor, b, data);
+      out.id = invoice.id;
+      note("登録", "プラン", "有料申込・請求書発行：" + invoice.id + " ／ " + invoice.price + "円 ／ " + invoice.terms);
+    },
+  },
+  "plan.withdraw": {
+    who: "admin",
+    always: true,
+    run({ actor, data, note }) {
+      const id = withdrawInvoice(actor, data);
+      note("更新", "プラン", "未入金の申込を取り消し：" + id);
+    },
+  },
+  "plan.decline": {
+    who: "admin",
+    always: true,
+    run({ actor, b, data, note }) {
+      decline(actor, b, data);
+      note("更新", "プラン", "見送りの回答を更新");
+    },
+  },
   "plan.interest": {
     who: "admin",
     always: true,
@@ -730,6 +852,11 @@ const handlers: Record<string, Handler> = {
         delete record.interest;
         note("更新", "プラン", "有料利用の事前申込を取り消し");
       } else {
+        requireIt(
+          !store.ledger(st.id) && !b.paidThrough,
+          "有料申込は指定された担当者のプラン管理でご確認ください。",
+          409,
+        );
         const { tier, cycle } = z
           .object({
             tier: z.union([z.literal(1), z.literal(2)]),
@@ -739,7 +866,7 @@ const handlers: Record<string, Handler> = {
           .parse(data);
         requireIt(!record.interest, "すでに事前申込を受け付けています。", 409);
         requireIt(
-          b.patients.filter((p) => !p.deleted).length <= tiers[tier].patients,
+          Math.max(b.patients.filter((p) => !p.deleted).length, workload(b.batches ?? [])) <= tiers[tier].patients,
           "登録患者数に合ったプランを選択してください。",
           409,
         );
@@ -754,7 +881,8 @@ const handlers: Record<string, Handler> = {
   "plan.select": {
     who: "admin",
     always: true,
-    run({ b, data, note }) {
+    run({ b, st, data, note }) {
+      requireIt(st.demoOwner, "通常の事業所では、運営者の入金確認後にプランが切り替わります。", 403);
       const v = z
         .object({
           tier: z
@@ -772,7 +900,8 @@ const handlers: Record<string, Handler> = {
   "plan.promo": {
     who: "admin",
     always: true,
-    run({ b, data, note }) {
+    run({ b, st, data, note }) {
+      requireIt(st.demoOwner, "プロモコードはデモ専用です。", 403);
       applyPromo(b, z.string().max(40).parse(data.code));
       note("更新", "プラン", "プロモコードを適用（無料期間は" + longDate(b.trialEnd) + "まで）");
     },
@@ -780,7 +909,8 @@ const handlers: Record<string, Handler> = {
   "plan.cancel": {
     who: "admin",
     always: true,
-    run({ b, data, note }) {
+    run({ b, st, data, note }) {
+      requireIt(st.demoOwner, "自動更新はありません。振込前の申込は請求履歴から取り消せます。", 403);
       const cancel = yes.parse(data.cancel);
       changeCancellation(b, cancel);
       note("更新", "プラン", cancel ? "期間末での解約を予約" : "解約の予約を取り消し");
@@ -910,7 +1040,7 @@ export async function command(who: Actor, input: unknown): Promise<Result & { st
       b = book(st);
     requireIt(
       handler.always || !readOnly(b),
-      "無料期間または契約期間が終了したため、閲覧のみ可能です。プラン管理でプランを選択してください。",
+      "無料期間または契約期間が終了したため、閲覧のみ可能です。プラン管理をご確認ください。",
       403,
     );
     requireIt(

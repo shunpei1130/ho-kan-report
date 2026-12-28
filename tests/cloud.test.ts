@@ -3,13 +3,15 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BlobPreconditionFailedError } from "@vercel/blob";
 import sharp from "sharp";
-import type { State } from "../shared/schema";
+import { policy, type State } from "../shared/schema";
+import { paymentDue, funnel } from "../shared/billing";
 import { serve } from "./browser";
 
 process.env.VERCEL = "1";
 process.env.SHIORI_MASTER_KEY = randomBytes(32).toString("hex");
 process.env.BLOB_READ_WRITE_TOKEN = "test-only";
 process.env.CRON_SECRET = "test-cron";
+process.env.SHIORI_OPERATOR_KEY = "operator-test-only-000";
 const { makeHandler, openStorage } = await import("../server/cloud");
 
 // Behaves like the storage service: the download address marks the label of a version as weak,
@@ -82,6 +84,95 @@ function service() {
   return fake;
 }
 const instance = (fake: ReturnType<typeof service>) => makeHandler(openStorage(fake.api as any));
+
+test("クラウド版：請求書発行の再試行と2拠点での同時入金確認でも、入金・期間・監査ログは1回分だけ残る", async (t) => {
+  const fake = service();
+  const [one, two] = await Promise.all([serve(t, instance(fake)), serve(t, instance(fake))]);
+  const desk = one(),
+    opA = one(),
+    opB = two(),
+    key = process.env.SHIORI_OPERATOR_KEY!;
+  await desk.json("auth/register", {
+    station: "検証用事業所",
+    name: "架空 担当",
+    email: "qa-practice@example.org",
+    password: "local-only-qa-test",
+    agree: true,
+  });
+  const s: State = await desk.json("state");
+  await opA.json("operator", {
+    action: "issuer",
+    key,
+    version: 0,
+    agree: true,
+    seller: {
+      name: "検証用事業者",
+      owner: "架空 販売",
+      address: "架空県テスト町",
+      tel: "000-0000-0000",
+      email: "cloud-qa@example.org",
+    },
+    bank: { bank: "試験銀行", branch: "架空支店", kind: "普通", number: "0000000", holder: "テストヨウ" },
+  });
+  await opB.json("operator", {
+    key,
+    action: "offer",
+    id: s.station,
+    account: s.me.id,
+    version: 0,
+    config: 1,
+    enable: true,
+    agree: true,
+  });
+  fake.conflicts = 2;
+  const placed = await desk.json("action", {
+    action: "plan.order",
+    revision: s.revision,
+    data: {
+      station: s.station,
+      patients: 10,
+      tier: 1,
+      cycle: "月払い",
+      price: 980,
+      buyer: "試験用法人",
+      terms: policy,
+      version: 1,
+      agree: true,
+      due: paymentDue(s.today),
+    },
+  });
+  const pending = await opB.json("operator", { action: "open", key });
+  assert.equal(pending.ledgers[0].invoices.length, 1);
+  assert.equal(pending.ledgers[0].invoices[0].id, placed.id);
+  const receive = {
+    key,
+    action: "receive",
+    id: s.station,
+    invoice: placed.id,
+    day: s.today,
+    amount: 980,
+    ref: "CLOUD-TEST-1",
+    agree: true,
+    version: pending.ledgers[0].version,
+  };
+  // B completes while A's save is in flight. Rerunning A may not renew a second time.
+  fake.meanwhile = () => opB.json("operator", receive);
+  await opA.refused(409, "operator", receive);
+  const saved = await opA.json("operator", { action: "open", key });
+  const invoice = saved.ledgers[0].invoices[0];
+  assert.deepEqual(
+    [saved.ledgers[0].matches.length, funnel(saved.ledgers).amount, funnel(saved.ledgers).renewed],
+    [1, 980, 0],
+  );
+  assert.equal((await desk.json("state")).paidThrough, invoice.paid.end);
+  const { rows } = await desk.json("log", { type: "audit" });
+  for (const label of ["有料申込・請求書発行", "入金確認："])
+    assert.equal(rows.filter((row: { detail: string }) => row.detail.startsWith(label)).length, 1);
+  for (const text of ["試験銀行", "架空支店", placed.id, receive.ref]) assert.ok(!fake.row!.bytes.includes(text));
+  const receipt = await desk.send("ticket", { type: "receipt", id: placed.id });
+  assert.equal(receipt.status, 200);
+  assert.equal(Buffer.from(await receipt.arrayBuffer()).toString("ascii", 0, 5), "%PDF-");
+});
 
 test("クラウド版：暗号化して保存し、同時更新をやり直し、改ざんと権限のない要求を拒む", async (t) => {
   const fake = service(),

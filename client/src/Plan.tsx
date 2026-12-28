@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { Check } from "lucide-react";
-import { longDate, periodEnd, planEnd, tiers, yearlyOff, type Tier } from "@shared/schema";
+import { longDate, periodEnd, planEnd, policy, tiers, yearlyOff, type Tier } from "@shared/schema";
+import { billingTerms, cannotOrder, isPending, workload } from "@shared/billing";
 import { Message, Modal, PageTitle, Panel, Spinner, useDesk, useWork } from "./ui";
 import { Meter } from "./Dashboard";
+import { BillingStatus, Checkout, InvoiceHistory } from "./Billing";
 
 type Cycle = "月払い" | "年払い";
 export const yen = (n: number) => "¥" + n.toLocaleString("ja-JP");
@@ -20,16 +22,16 @@ function Reservation() {
   const { s, manage, act, ask } = useDesk(),
     work = useWork();
   const [open, setOpen] = useState(false),
-    [tier, setTier] = useState(s.usage.patients > tiers[1].patients ? 2 : 1),
+    [tier, setTier] = useState(Math.max(s.usage.patients, workload(s.batches)) > tiers[1].patients ? 2 : 1),
     [cycle, setCycle] = useState<Cycle>("月払い"),
     [agree, setAgree] = useState(false);
   const pending = s.interest;
-  if (!manage || s.demo) return null;
+  if (!manage || s.demo || (!pending && (s.managedBilling || s.paidThrough))) return null;
   const withdraw = async () => {
     if (
       await ask({
         title: "事前申込を取り消しますか？",
-        text: "検証版のプランと登録データは変わりません。",
+        text: "利用中のプランと登録データは変わりません。",
         action: "申込を取り消す",
         danger: true,
       })
@@ -37,7 +39,10 @@ function Reservation() {
       work.run(() => act("plan.interest", { withdraw: true }, "事前申込を取り消しました。"));
   };
   return (
-    <Panel title={pending ? "有料利用の事前申込を受け付けました" : "正式版の有料利用"} className="reservation">
+    <Panel
+      title={pending ? "有料利用の事前申込を受け付けました" : "請求書払いのご案内を希望する方へ"}
+      className="reservation"
+    >
       <div className="stack tight">
         {pending ? (
           <>
@@ -50,7 +55,7 @@ function Reservation() {
           </>
         ) : null}
         <p>
-          正式提供のご案内を希望する事業所向けです。事前申込では契約も請求も発生せず、検証版のプランは変わりません。
+          事前申込は、運営者に連絡を希望するための手続きです。契約や請求は発生しません。運営者が確認した担当者だけが、プラン一覧から有料利用を申し込めます。
         </p>
         {!open && <Message bad text={work.error} />}
         <div>
@@ -111,20 +116,20 @@ function Reservation() {
                   type="radio"
                   name="tier"
                   checked={tier === i}
-                  disabled={s.usage.patients > tiers[i].patients}
+                  disabled={Math.max(s.usage.patients, workload(s.batches)) > tiers[i].patients}
                   onChange={() => {
                     setTier(i);
                     setAgree(false);
                   }}
                 />
                 <span>
-                  <b>{tiers[i].name}</b>（{i===2?"患者数の上限なし":featuresOf(tiers[i])[0]}）<br />
+                  <b>{tiers[i].name}</b>（{i === 2 ? "患者数の上限なし" : featuresOf(tiers[i])[0]}）<br />
                   {cycleName(cycle)}
                   {yen(priceOf(tiers[i], cycle))}（税込）
                 </span>
               </label>
             ))}
-            <p>申込後も契約や自動課金はありません。正式な契約には別途お手続きが必要です。</p>
+            <p>事前申込後も契約や自動課金はありません。{billingTerms.scope}</p>
             <label className="sales-option">
               <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
               <span>表示の料金で利用を希望し、運営者から上記メールアドレスへの連絡に同意します。</span>
@@ -150,17 +155,20 @@ export function Plan() {
     current = tiers[tier],
     trialOver = s.trialEnd < s.today,
     ends = planEnd(s);
+  const [order, setOrder] = useState<number | null>(null);
+  const pending = s.billing?.invoices.some((v) => isPending(v, s.today));
   const [shown, setShown] = useState<Cycle>(tier ? cycle : "月払い"),
     [code, setCode] = useState("");
   const select = useWork(),
     promo = useWork();
   const choose = async (index: number) => {
+    if (!s.demo) return setOrder(index);
     const t = tiers[index];
     if (
       !(await ask({
         title: "プランを変更しますか？",
         text: index
-          ? `${t.name}（${cycleName(shown)}${yen(priceOf(t, shown))}）に変更します。検証版のため決済は行わず、料金は請求されません。`
+          ? `${t.name}（${cycleName(shown)}${yen(priceOf(t, shown))}）に変更します。デモのため料金は請求されません。`
           : `トライアルに戻します。${longDate(s.trialEnd)}まで無料で利用できます。`,
         action: "変更する",
       }))
@@ -195,7 +203,8 @@ export function Plan() {
   };
   return (
     <>
-      <PageTitle title="プラン管理" desc="料金プランの確認と変更を行います。" />
+      <PageTitle title="プラン管理" desc={s.demo ? "デモでは無料でプランを切り替えられます。" : billingTerms.scope} />
+      <InvoiceHistory />
       <Reservation />
       <div className="split even level">
         <Panel title="現在のプラン">
@@ -211,12 +220,15 @@ export function Plan() {
                   ? longDate(ends) + "に終了しました"
                   : !tier
                     ? longDate(s.trialEnd) + "まで無料"
-                    : s.cancelOn
-                      ? longDate(s.cancelOn) + "に解約予定"
-                      : "現在の期間：" + longDate(periodEnd(s, s.today)) + "まで"}
+                    : s.paidThrough
+                      ? longDate(s.paidThrough) + "まで利用可能（自動更新なし）"
+                      : s.cancelOn
+                        ? longDate(s.cancelOn) + "に解約予定"
+                        : "現在の期間：" + longDate(periodEnd(s, s.today)) + "まで"}
               </small>
             </div>
-            <Meter name="登録患者数" used={s.usage.patients} max={current.patients} unit="名" />
+            <Meter name="更新チェック表の対応中" used={workload(s.batches)} max={current.patients} unit="名" />
+            <Meter name="練習用の登録患者数" used={s.usage.patients} max={current.patients} unit="名" />
             <Meter name="今月の指示書作成" used={s.usage.orders} max={current.orders} unit="件" />
             <Meter name="今月のOCR" used={s.usage.ocr} max={current.ocr} unit="回" />
             {!tier && (
@@ -227,27 +239,37 @@ export function Plan() {
             )}
           </div>
         </Panel>
-        <Panel title="支払い方法">
-          <div className="stack tight">
-            <p>支払い方法が設定されていません。</p>
-            {!tier && <p>無料期間終了後はプランを選択してください。</p>}
-            <p className="muted">検証版には決済機能がないため、どのプランを選んでも料金は発生しません。</p>
-            {tier > 0 && manage && !s.locked && (
-              <div>
-                <button className="btn sm-btn" disabled={select.working} onClick={cancel}>
-                  {s.cancelOn ? "解約の予約を取り消す" : "解約を予約する"}
-                </button>
-              </div>
-            )}
-          </div>
-        </Panel>
+        {s.demo ? (
+          <Panel title="支払い方法">
+            <div className="stack tight">
+              <p>支払い方法が設定されていません。</p>
+              {!tier && <p>無料期間終了後はプランを選択してください。</p>}
+              <p className="muted">デモではどのプランを選んでも料金は発生しません。</p>
+              {tier > 0 && manage && !s.locked && (
+                <div>
+                  <button className="btn sm-btn" disabled={select.working} onClick={cancel}>
+                    {s.cancelOn ? "解約の予約を取り消す" : "解約を予約する"}
+                  </button>
+                </div>
+              )}
+            </div>
+          </Panel>
+        ) : (
+          <BillingStatus />
+        )}
       </div>
       <Panel
         title="プラン一覧"
         desc={
-          manage
-            ? "検証版で試すプランを選びます。正式版の事前申込とは別です。"
-            : "プランの変更は、事業所管理者のみ行えます。"
+          s.demo
+            ? "デモ専用の切り替えです。"
+            : manage
+              ? pending
+                ? "請求書を発行済みです。入金確認までは現在の利用枠が適用されます。"
+                : s.billing?.offer
+                  ? "税込・1事業所あたり。入金確認後に有料枠が使えます。"
+                  : "税込・1事業所あたり。有料利用は個別にご案内しています。"
+              : "プランの変更は、事業所管理者のみ行えます。"
         }
         actions={
           <>
@@ -295,46 +317,69 @@ export function Plan() {
                       </li>
                     ))}
                   </ul>
-                  <button
-                    className={on ? "btn" : "btn primary"}
-                    disabled={!manage || select.working || on || (!i && trialOver)}
-                    onClick={() => choose(i)}
-                  >
-                    {on ? "現在のプラン" : "プランを選択"}
-                  </button>
+                  {s.demo ? (
+                    <button
+                      className={on ? "btn" : "btn primary"}
+                      disabled={!manage || select.working || on || (!i && trialOver)}
+                      onClick={() => choose(i)}
+                    >
+                      {on ? "現在のプラン" : "プランを選択"}
+                    </button>
+                  ) : !i ? (
+                    <small className="muted">{tier || trialOver ? "申込不要" : "現在のプラン"}</small>
+                  ) : s.billing?.offer && !pending ? (
+                    cannotOrder(s, i, s.today) ? (
+                      <small className="muted">{cannotOrder(s, i, s.today)}</small>
+                    ) : (
+                      <button
+                        className="btn primary"
+                        disabled={
+                          s.me.version !== policy || Math.max(s.usage.patients, workload(s.batches)) > t.patients
+                        }
+                        onClick={() => choose(i)}
+                      >
+                        {tier && !s.locked ? "更新内容を確認" : t.name + "を申し込む"}
+                      </button>
+                    )
+                  ) : null}
                 </li>
               );
             })}
           </ul>
         </div>
       </Panel>
-      <Panel title="プロモコード" desc="プロモコードをお持ちの方はこちら">
-        {s.trialRedeemed ? (
-          <p className="muted">プロモコードは適用済みです。</p>
-        ) : (
-          <form className="stack tight" onSubmit={apply} noValidate>
-            <div className="with-action">
-              <input
-                aria-label="プロモコード"
-                placeholder="プロモコードを入力してください。"
-                autoComplete="off"
-                maxLength={40}
-                value={code}
-                disabled={!manage}
-                onChange={(e) => {
-                  setCode(e.target.value);
-                  promo.setError("");
-                }}
-              />
-              <button className="btn primary" disabled={!manage || promo.working}>
-                {promo.working && <Spinner />}
-                適用
-              </button>
-            </div>
-            <Message text={promo.error} bad />
-          </form>
-        )}
-      </Panel>
+      {order !== null && manage && s.billing?.offer && !pending && (
+        <Checkout initialTier={order} cycle={shown} offer={s.billing.offer} close={() => setOrder(null)} />
+      )}
+      {s.demo && (
+        <Panel title="プロモコード" desc="プロモコードをお持ちの方はこちら">
+          {s.trialRedeemed ? (
+            <p className="muted">プロモコードは適用済みです。</p>
+          ) : (
+            <form className="stack tight" onSubmit={apply} noValidate>
+              <div className="with-action">
+                <input
+                  aria-label="プロモコード"
+                  placeholder="プロモコードを入力してください。"
+                  autoComplete="off"
+                  maxLength={40}
+                  value={code}
+                  disabled={!manage}
+                  onChange={(e) => {
+                    setCode(e.target.value);
+                    promo.setError("");
+                  }}
+                />
+                <button className="btn primary" disabled={!manage || promo.working}>
+                  {promo.working && <Spinner />}
+                  適用
+                </button>
+              </div>
+              <Message text={promo.error} bad />
+            </form>
+          )}
+        </Panel>
+      )}
     </>
   );
 }

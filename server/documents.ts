@@ -6,6 +6,7 @@ import type { PDFiumLibrary } from "@hyzyla/pdfium/inline";
 import { requireIt } from "./storage";
 
 export type Paper = {
+  accounting?: boolean;
   heading: string;
   right?: string[];
   to?: string;
@@ -36,7 +37,7 @@ async function render(d: Paper) {
   }
   const gap = (n: number) => pdf.moveDown(n);
   pdf.fillColor("#5b6b6f");
-  line("訪看しおり　検証版（架空データ専用）", 8.5);
+  line(d.accounting ? "訪看しおり　事業所向け先行利用" : "訪看しおり　練習用（架空データ専用）", 8.5);
   gap(0.8);
   pdf.fillColor("#14262b");
   line(d.heading, 19, "center");

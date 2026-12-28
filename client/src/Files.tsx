@@ -205,14 +205,13 @@ export function Reader({
             </button>
           </>
         )}
-        {s.demo && (
-          <button type="button" className="link" disabled={working} onClick={sample}>
-            <ScanLine size={16} />
-            架空の見本で試す
-          </button>
-        )}
+        <button type="button" className="link" disabled={working} onClick={sample}>
+          <ScanLine size={16} />
+          架空の見本で試す
+        </button>
       </div>
       <p className="muted micro">
+        書類はサーバーで処理します。実際の患者の書類は撮影・選択しないでください。
         {papers && "「写真・PDFを追加」は、読み取らずに原本だけを保存します。"}
         今月のAI読み取り：{quota(s.usage.ocr, tiers[s.settings.tier].ocr, "回")}
       </p>

@@ -19,6 +19,7 @@ import {
 } from "./ui";
 import { Shell } from "./Shell";
 import { Dashboard } from "./Dashboard";
+import { Renewals } from "./Renewals";
 import { PatientDetail, PatientForm, PatientList } from "./Patients";
 import { OrderDetail, OrderForm, OrderList } from "./Instructions";
 import { Requests } from "./Requests";
@@ -36,6 +37,7 @@ import "./work.css";
 const key = ["/state"];
 const titles: [RegExp, string][] = [
   [/^\/dashboard/, "ダッシュボード"],
+  [/^\/renewals/, "更新チェック表"],
   [/^\/patients\/new/, "新規患者登録"],
   [/^\/patients/, "患者管理"],
   [/^\/instructions\/new/, "指示書登録"],
@@ -148,6 +150,9 @@ function Workspace({ leave }: { leave: DeskState["leave"] }) {
         <Switch>
           <Route path="/dashboard">
             <Dashboard />
+          </Route>
+          <Route path="/renewals">
+            <Renewals />
           </Route>
           <Route path="/patients">
             <PatientList />

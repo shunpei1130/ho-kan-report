@@ -143,7 +143,7 @@ export const tiers: Tier[] = [
   { name: "スタンダード", patients: 50, orders: Infinity, ocr: 50, monthly: 980, annual: yearly(980) },
   { name: "無制限", patients: Infinity, orders: Infinity, ocr: Infinity, monthly: 5000, annual: yearly(5000) },
 ];
-export const policy = "検証版 1.2";
+export const policy = "先行利用版 2.0";
 export const stages = ["未対応", "連絡済み", "商談中", "契約意思を確認", "対応終了"] as const;
 export type Interest = {
   at: string;
@@ -152,6 +152,56 @@ export type Interest = {
   tier: 1 | 2;
   cycle: "月払い" | "年払い";
   price: number;
+};
+export const declineReasons = [
+  "実際の患者情報が使えない",
+  "価格が合わない",
+  "今の管理方法で足りる",
+  "必要な機能がない",
+  "銀行振込では支払えない",
+  "事業所内で承認が得られない",
+  "その他",
+] as const;
+export type Decline = { at: string; reason: (typeof declineReasons)[number] };
+// A deadline is an office work date, never a patient key. No free text or attachments.
+export type Batch = { due: string; open: number; sent: number; done: number };
+export type BatchUse = { first: string; last: string; days: number };
+export type Seller = { name: string; owner: string; address: string; tel: string; email: string };
+export type Bank = { bank: string; branch: string; kind: "普通" | "当座"; number: string; holder: string };
+export type BillingConfig = { version: number; seller: Seller; bank: Bank; at: string };
+export type Payment = { at: string; day: string; start: string; end: string };
+export type Invoice = Interest & {
+  id: string;
+  buyer: string;
+  patients: number;
+  daysAtOrder: number;
+  workAtOrder?: boolean;
+  due: string;
+  terms: string;
+  seller: Seller;
+  bank: Bank;
+  cancelled?: string;
+  paid?: Payment;
+  refunded?: { at: string; day: string };
+};
+// Only the operator receives the full journal and bank statement references.
+export type Ledger = {
+  station: string;
+  account: string;
+  config: number;
+  version: number;
+  offeredAt: string;
+  firstUse?: string;
+  workConfirmed?: boolean;
+  seenAt?: string;
+  declined?: Decline;
+  invoices: Invoice[];
+  matches: { invoice: string; kind: "入金" | "返金"; ref: string; at: string }[];
+};
+export type BillingView = {
+  offer?: { seller: Seller; version: number; seen: boolean };
+  declined?: Decline;
+  invoices: Invoice[];
 };
 export type SalesRecord = {
   interest?: Interest;
@@ -173,6 +223,9 @@ export type Customer = {
   orders: number;
   ocr: number;
   last: string;
+  admins: { id: string; name: string; email: string }[];
+  batchDays: number;
+  workConfirmed?: boolean;
   interest?: Interest;
   stage: (typeof stages)[number];
   memo: string;
@@ -568,6 +621,10 @@ export type Book = {
   invites: Invite[];
   backups: BackupItem[];
   trialEnd: string;
+  paidThrough?: string;
+  batches?: Batch[];
+  batchUse?: BatchUse;
+  workConfirmed?: boolean;
   planStart?: string;
   cancelOn?: string;
   trialUntil?: string;
@@ -661,10 +718,10 @@ function separate(raw: any): Book {
 }
 
 // ---- Plan and usage ----
-type Contract = Pick<Book, "settings" | "trialEnd" | "cancelOn" | "trialUntil" | "planStart">;
+type Contract = Pick<Book, "settings" | "trialEnd" | "cancelOn" | "trialUntil" | "planStart" | "paidThrough">;
 export function planEnd(b: Contract) {
   if (!b.settings.tier) return b.trialEnd;
-  return b.cancelOn || b.trialUntil || "";
+  return b.paidThrough || b.cancelOn || b.trialUntil || "";
 }
 export const readOnly = (b: Contract, today = dateAt()) => !!planEnd(b) && planEnd(b) < today;
 export function periodEnd(b: Contract, today = dateAt()) {
@@ -679,6 +736,18 @@ export function periodEnd(b: Contract, today = dateAt()) {
   return end < today ? inclusiveMonthEnd(start, (n + 1) * size) : end;
 }
 export const livePatients = (b: Pick<Book, "patients">) => b.patients.filter((p) => !p.deleted);
+const peopleCount = z.number().int().min(0).max(99999);
+export const batchInput = z
+  .strictObject({
+    due: z.string().refine(dateValid, "作業期限を確認してください。"),
+    open: peopleCount,
+    sent: peopleCount,
+    done: peopleCount,
+  })
+  .refine(
+    (v) => v.open + v.sent + v.done > 0 && v.open + v.sent + v.done <= 99999,
+    "1日あたりの合計は1〜99,999名にしてください。",
+  );
 export const activePatients = (b: Pick<Book, "patients">) =>
   livePatients(b).filter((p) => p.status !== "死亡" && p.status !== "終了");
 export function activeOrders(b: Pick<Book, "patients" | "orders">) {
@@ -795,6 +864,7 @@ export type State = Pick<
   | "invites"
   | "backups"
   | "trialEnd"
+  | "paidThrough"
   | "planStart"
   | "cancelOn"
   | "trialUntil"
@@ -814,6 +884,10 @@ export type State = Pick<
   notices: Notice[];
   usage: Usage;
   interest?: Interest;
+  billing?: BillingView;
+  managedBilling?: boolean;
+  batches: Batch[];
+  workConfirmed?: boolean;
   locked: boolean;
   demo: boolean;
   today: string;

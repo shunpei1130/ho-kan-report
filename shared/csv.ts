@@ -1,6 +1,8 @@
 import {
   blankOrder,
   blankPatient,
+  batchInput,
+  type Batch,
   clean,
   dateAt,
   kindOf,
@@ -87,6 +89,34 @@ export const patientsCsv = (list: PatientInput[]) => {
     ...list.map((p) => columns.map(([key]) => (p as Record<string, unknown>)[key])),
   ]);
 };
+export const batchColumns = ["作業期限", "未依頼", "返送待ち", "受領済み"];
+export const batchesCsv = (rows: Batch[]) =>
+  csvText([batchColumns, ...rows.map((r) => [r.due, r.open, r.sent, r.done])]);
+// Read in the browser. Do not forward an entire spreadsheet, cells or the original filename.
+export function readBatches(data: Record<string, string>[]): Batch[] {
+  if (!data.length || data.length > 400) throw Error("作業期限は1回につき1〜400行にしてください。");
+  const seen = new Set<string>();
+  return data.map((row, i) => {
+    if (Object.keys(row).length !== 4 || !batchColumns.every((k) => Object.hasOwn(row, k)))
+      throw Error(
+        "作業期限、未依頼、返送待ち、受領済みの4列だけを使用してください。氏名や患者番号のある台帳は使えません。",
+      );
+    const values = batchColumns.map((key) => row[key].trim().normalize("NFKC"));
+    const [due, open, sent, done] = values;
+    const result = batchInput.safeParse({
+      due: parseDate(due),
+      open: Number(open),
+      sent: Number(sent),
+      done: Number(done),
+    });
+    if (!result.success || !values.slice(1).every((v) => /^\d{1,5}$/.test(v)))
+      throw Error(i + 2 + "行目の作業期限と人数を確認してください。人数には0以上の整数を入力します。");
+    if (seen.has(result.data.due))
+      throw Error(i + 2 + "行目の作業期限が重複しています。期限ごとに1行にまとめてください。");
+    seen.add(result.data.due);
+    return result.data;
+  });
+}
 export const ordersCsv = (list: Order[], patients: Patient[], kinds: Kind[]) =>
   csvText([
     orderColumns.map((c) => c[1]),

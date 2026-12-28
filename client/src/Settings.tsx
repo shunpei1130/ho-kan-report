@@ -626,7 +626,7 @@ function Leave({ close }: { close: () => void }) {
           <p className="prose">
             {others.length
               ? `退会すると、「${s.settings.name}」のデータにアクセスできなくなります。登録したデータは残り、ほかのスタッフが引き続き利用します。`
-              : `「${s.settings.name}」を利用しているのは自分だけです。退会すると事業所が閉鎖され、患者・指示書・依頼文のデータにアクセスできなくなります。閉鎖は取り消せず、データは30日を過ぎると自動で削除されます。必要なデータは、先に「データバックアップ」で保存してください。`}
+              : `「${s.settings.name}」を利用しているのは自分だけです。退会すると事業所は閉鎖され、元に戻せません。業務データは閉鎖から30日を過ぎると削除されますが、会計上の取引記録は残ります。更新チェック表のCSV、請求書・領収書、必要なバックアップは先に保存してください。`}
           </p>
           <label className="check">
             <input type="checkbox" checked={sure} onChange={(e) => setSure(e.target.checked)} />

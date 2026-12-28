@@ -99,14 +99,14 @@ const entry = (last: string, first = "例子") => ({
 const practice = () => newBook("テスト用事業所", "試験 管理者", "test@example.org");
 
 // A practice with one member of each role, signed in as each of them.
-function organization(change: (b: ReturnType<typeof practice>, p: Patient) => void = () => {}) {
+function organization(change: (b: ReturnType<typeof practice>, p: Patient) => void = () => {}, demo = false) {
   const id = uid(),
     b = practice(),
     p = patient();
   b.patients.push(p);
   b.orders.push(order(p));
   change(b, p);
-  store.addStation(id, b);
+  store.addStation(id, b, demo ? uid() : undefined);
   const enter = (name: string, role: Role) => {
     const person = {
       name,
@@ -456,9 +456,9 @@ test("料金は50名まで月980円、51名以上は月5,000円で、年額は12
   );
 });
 
-test("スタンダードは50名まで登録でき、51人目からは無制限で登録する", async () => {
+test("デモのスタンダードは50名まで登録でき、51人目からは無制限で登録する", async () => {
   // The practice starts with one patient, so 49 more reach the limit.
-  const a = organization((b) => b.patients.push(...Array.from({ length: 48 }, (_, i) => patient("試験" + i))));
+  const a = organization((b) => b.patients.push(...Array.from({ length: 48 }, (_, i) => patient("試験" + i))), true);
   await a.run("plan.select", { tier: 1, cycle: "月払い" });
   await a.run("patient.save", { value: entry("五十") });
   assert.equal(a.now().usage.patients, 50);
@@ -470,8 +470,8 @@ test("スタンダードは50名まで登録でき、51人目からは無制限�
   await assert.rejects(a.run("plan.select", { tier: 3, cycle: "月払い" }));
 });
 
-test("トライアルの上限、プロモコード、プラン変更、解約の予約と取り消し", async () => {
-  const a = organization();
+test("デモでトライアルの上限、プロモコード、プラン変更、解約の予約と取り消しを試す", async () => {
+  const a = organization(undefined, true);
   const rows = ["一", "二", "三", "四", "五"].map((n) => entry("試験" + n));
   await assert.rejects(a.run("patient.import", { rows }), refused(409, /上限（5名）/));
   assert.equal(a.now().patients.length, 1);
@@ -501,14 +501,22 @@ test("トライアルの上限、プロモコード、プラン変更、解約�
   assert.equal(readOnly(b, "2027-03-01"), false);
 });
 
-test("無料期間が終わると閲覧のみになり、プランを選ぶと再開できる", async () => {
+test("無料期間が終わると閲覧のみになり、プランを選ぶだけでは再開できない", async () => {
   const a = organization((b) => (b.trialEnd = shift(dateAt(), -1)));
   assert.equal(a.now().locked, true);
   await assert.rejects(a.run("patient.save", { value: entry("再開") }), refused(403, /閲覧のみ/));
-  await assert.rejects(a.run("plan.select", { tier: 0, cycle: "月払い" }), refused(409, /終了しています/));
-  await a.run("plan.select", { tier: 1, cycle: "年払い" });
-  await a.run("patient.save", { value: entry("再開") });
-  assert.equal(a.now().patients.length, 2);
+  await assert.rejects(a.run("plan.select", { tier: 0, cycle: "月払い" }), refused(403));
+  await assert.rejects(a.run("plan.select", { tier: 1, cycle: "年払い" }), refused(403));
+  await assert.rejects(a.run("plan.promo", { code: "TRIAL6" }), refused(403));
+  await assert.rejects(a.run("plan.cancel", { cancel: false }), refused(403));
+  assert.equal(a.now().locked, true);
+  const legacy = organization((b) => {
+    b.settings.tier = 2;
+    b.patients.push(...Array.from({ length: 6 }, () => patient()));
+  });
+  assert.equal(legacy.now().settings.tier, 0);
+  assert.equal(legacy.now().patients.length, 7);
+  await assert.rejects(legacy.run("patient.save", { value: entry("追加") }), refused(409));
 });
 
 test("依頼文、テンプレート、指示書種類を編集でき、最後の1件は削除できない", async () => {
@@ -624,7 +632,7 @@ test("以前の4つのプランを新しい3つのプランに引き継ぎ、始
   );
   // Reading the same book again must not move its plan a second time.
   assert.equal(normalizeBook(kept[2]).settings.tier, 1);
-  assert.equal(practice().trialEnd, shift(dateAt(), 30));
+  assert.equal(practice().trialEnd, shift(dateAt(), 29));
 });
 
 test("JSONバックアップを復元すると、同じ記録は上書きし、ほかの記録は残す", async () => {

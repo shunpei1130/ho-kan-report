@@ -161,7 +161,7 @@ export function OrderList() {
   ] as const;
   return (
     <>
-      <PageTitle title="指示書管理" desc="訪問看護指示書の登録と期限の管理を行います。">
+      <PageTitle title="指示書管理" desc="架空の指示書を使って、登録と期限管理を試せます。">
         {can && <NewButton to="/instructions/new" text="指示書登録" />}
       </PageTitle>
       <div className="stats">
@@ -418,7 +418,7 @@ function OrderEditor({ old }: { old?: Order }) {
       )}
       <Panel
         title="指示書を読み取る（写真・PDF）（任意）"
-        desc="届いた指示書の内容を入力欄に反映し、原本も一緒に保存します。"
+        desc="架空の書類専用です。読み取った原本は指示書と一緒に保存されます。実際の書類は選ばないでください。"
       >
         <div className="stack">
           <Reader

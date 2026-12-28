@@ -15,7 +15,7 @@ const settings = {
     need: "テンプレート名、テンプレート内容",
   },
 };
-export async function readTable(file: File) {
+export async function readTable(file: File, expected?: string[]) {
   if (file.size > 2e6) throw Error("CSVファイルは2MBまでです。");
   const bytes = await file.arrayBuffer();
   let text: string;
@@ -33,6 +33,17 @@ export async function readTable(file: File) {
   if (errors.some((e) => e.type === "Quotes"))
     throw Error('CSVファイルを読み込めません。引用符（"）の数を確認してください。');
   if (!meta.fields?.length || !data.length) throw Error("1行目に項目名、2行目以降にデータを入れてください。");
+  if (
+    expected &&
+    (meta.fields.length !== expected.length || !expected.every((k) => meta.fields!.includes(k)) || errors.length)
+  )
+    throw Error(
+      "列の数と項目名を確認してください。使えるのは「" +
+        expected.join("・") +
+        "」の" +
+        expected.length +
+        "列だけです。",
+    );
   return data;
 }
 export function CsvImport({ kind, close }: { kind: CsvKind; close: (ids?: string[]) => void }) {
@@ -89,6 +100,9 @@ export function CsvImport({ kind, close }: { kind: CsvKind; close: (ids?: string
       }
     >
       <div className="stack">
+        {kind !== "templates" && (
+          <p className="note">練習用のCSVだけを選んでください。実在する患者の台帳や指示書は取り込めません。</p>
+        )}
         <p>
           1行目が項目名のCSVファイルを選択してください。必要な項目は、{c.need}です。文字コードは
           <span className="unit">UTF-8</span>と<span className="unit">Shift_JIS</span>に対応しています。

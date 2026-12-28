@@ -9,6 +9,8 @@ import {
   jp,
   longDate,
   longest,
+  tiers,
+  type Invoice,
   type Order,
   type Original,
   type Patient,
@@ -102,6 +104,45 @@ export async function scanUploads(data: unknown, mode: "patient" | "order") {
 export const preview = (data: string, page: number, thumb: boolean) =>
   task<{ src: string; pages: number }>({ op: "preview", data, page, thumb });
 const render = (paper: Paper) => task<{ data: string }>({ op: "render", paper });
+// Issuer and bank are a snapshot, not a lookup of the current operator settings.
+export function renderBill(v: Invoice, receipt: boolean) {
+  const { seller: s, bank: b, paid: p } = v;
+  const amount = v.price.toLocaleString("ja-JP") + "円（税込）";
+  const fields: string[][] = [
+    [receipt ? "領収金額" : "ご請求金額", amount],
+    ["明細", "訪看しおり　" + tiers[v.tier].name + "・" + v.cycle + "　1事業所"],
+    ["対象", "更新チェック表の集計利用（患者別の機能は架空データ専用）"],
+    ["支払方法", "銀行振込（一括前払い）"],
+  ];
+  if (receipt && p) {
+    fields.push(["着金日", longDate(p.day)], ["利用期間", longDate(p.start) + " 〜 " + longDate(p.end)]);
+  } else {
+    fields.push(
+      ["支払期限", longDate(v.due) + " 着金分まで"],
+      ["振込先", b.bank + "　" + b.branch + "　" + b.kind + " " + b.number],
+      ["口座名義", b.holder],
+    );
+  }
+  return render({
+    accounting: true,
+    heading: receipt ? "領収書" : "請求書",
+    right: ["請求番号 " + v.id, "発行日 " + longDate(receipt && p ? p.at.slice(0, 10) : v.at.slice(0, 10))],
+    to: v.buyer + "　御中",
+    from: [s.name, "販売責任者　" + s.owner, s.address, "電話 " + s.tel + " ／ " + s.email],
+    fields,
+    title: receipt
+      ? "上記の金額を領収しました。"
+      : p
+        ? "入金確認済みです。二重に振り込まないでください。"
+        : "お振り込みについて",
+    body:
+      (!receipt && !p
+        ? "振込名義の先頭に「" +
+          v.id.slice(-8) +
+          "」を付けてください。振込手数料はご負担ください。入金確認後に利用できます。\n"
+        : "") + "自動更新はありません。本書は適格請求書ではありません。お問い合わせは請求元にご連絡ください。",
+  });
+}
 // The papers of a demo are kept as text and drawn when someone opens them.
 export async function openOriginal(station: string, id: string) {
   const bytes = await store.getFile(station, id);
