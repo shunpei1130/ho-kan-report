@@ -1,4 +1,4 @@
-import { get, put, BlobPreconditionFailedError } from "@vercel/blob";
+import { get, head, put, BlobPreconditionFailedError, BlobNotFoundError } from "@vercel/blob";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { app, errors } from "./app";
 import { cloud, configured, Fail, withSnapshot } from "./storage";
@@ -10,10 +10,19 @@ const ready = registerRoutes(null, app).then(() => app.use(errors));
 
 export const blobStorage = {
   async read() {
+    // Use the storage API's opaque ETag for writes, not the HTTP representation
+    // returned by the download endpoint. Bracket the uncached read for consistency.
+    const before = await head(path).catch((error) => {
+      if (error instanceof BlobNotFoundError) return null;
+      throw error;
+    });
+    if (!before) return null;
     const result = await get(path, { access: "private", useCache: false });
-    if (!result) return null;
+    if (!result) throw new BlobPreconditionFailedError();
     if (result.statusCode !== 200 || !result.blob.etag) throw new Error("Snapshot unavailable");
-    return { bytes: Buffer.from(await new Response(result.stream).arrayBuffer()), etag: result.blob.etag };
+    const bytes = Buffer.from(await new Response(result.stream).arrayBuffer());
+    if (!before.etag || (await head(path)).etag !== before.etag) throw new BlobPreconditionFailedError();
+    return { bytes, etag: before.etag };
   },
   async write(bytes: Buffer, etag?: string) {
     await put(path, bytes, {
