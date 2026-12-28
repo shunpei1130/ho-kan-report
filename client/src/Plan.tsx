@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check } from "lucide-react";
 import { longDate, periodEnd, planEnd, tiers, yearlyOff, type Tier } from "@shared/schema";
-import { Message, PageTitle, Panel, Spinner, useDesk, useWork } from "./ui";
+import { Message, Modal, PageTitle, Panel, Spinner, useDesk, useWork } from "./ui";
 import { Meter } from "./Dashboard";
 
 type Cycle = "月払い" | "年払い";
@@ -16,6 +16,134 @@ const featuresOf = (t: Tier) => [
   "CSV機能",
 ];
 
+function Reservation() {
+  const { s, manage, act, ask } = useDesk(),
+    work = useWork();
+  const [open, setOpen] = useState(false),
+    [tier, setTier] = useState(s.usage.patients > tiers[1].patients ? 2 : 1),
+    [cycle, setCycle] = useState<Cycle>("月払い"),
+    [agree, setAgree] = useState(false);
+  const pending = s.interest;
+  if (!manage || s.demo) return null;
+  const withdraw = async () => {
+    if (
+      await ask({
+        title: "事前申込を取り消しますか？",
+        text: "検証版のプランと登録データは変わりません。",
+        action: "申込を取り消す",
+        danger: true,
+      })
+    )
+      work.run(() => act("plan.interest", { withdraw: true }, "事前申込を取り消しました。"));
+  };
+  return (
+    <Panel title={pending ? "有料利用の事前申込を受け付けました" : "正式版の有料利用"} className="reservation">
+      <div className="stack tight">
+        {pending ? (
+          <>
+            <b>
+              {tiers[pending.tier].name} ・ {pending.cycle}　{yen(pending.price)}（税込）
+            </b>
+            <p>
+              {pending.at} 受付　{pending.name}（{pending.email}）
+            </p>
+          </>
+        ) : null}
+        <p>
+          正式提供のご案内を希望する事業所向けです。事前申込では契約も請求も発生せず、検証版のプランは変わりません。
+        </p>
+        {!open && <Message bad text={work.error} />}
+        <div>
+          <button
+            className={pending ? "btn sm-btn" : "btn primary"}
+            disabled={work.working}
+            onClick={
+              pending
+                ? withdraw
+                : () => {
+                    setAgree(false);
+                    work.setError("");
+                    setOpen(true);
+                  }
+            }
+          >
+            {pending ? "事前申込を取り消す" : "有料利用を事前に申し込む"}
+          </button>
+        </div>
+      </div>
+      {open && !pending && (
+        <Modal title="有料利用の事前申込" busy={work.working} onClose={() => setOpen(false)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (agree)
+                work.run(async () => {
+                  await act("plan.interest", { tier, cycle, agree }, "事前申込を受け付けました。");
+                  setOpen(false);
+                });
+            }}
+          >
+            <p>
+              <b>{s.settings.name}</b>
+              <br />
+              {s.me.name} ・ {s.me.email}
+            </p>
+            <div className="tabs" role="group" aria-label="希望する支払い方法">
+              {(["月払い", "年払い"] as const).map((c) => (
+                <button
+                  type="button"
+                  key={c}
+                  className={cycle === c ? "on" : ""}
+                  aria-pressed={cycle === c}
+                  onClick={() => {
+                    setCycle(c);
+                    setAgree(false);
+                  }}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+            {[1, 2].map((i) => (
+              <label className="sales-option" key={i}>
+                <input
+                  type="radio"
+                  name="tier"
+                  checked={tier === i}
+                  disabled={s.usage.patients > tiers[i].patients}
+                  onChange={() => {
+                    setTier(i);
+                    setAgree(false);
+                  }}
+                />
+                <span>
+                  <b>{tiers[i].name}</b>（{i===2?"患者数の上限なし":featuresOf(tiers[i])[0]}）<br />
+                  {cycleName(cycle)}
+                  {yen(priceOf(tiers[i], cycle))}（税込）
+                </span>
+              </label>
+            ))}
+            <p>申込後も契約や自動課金はありません。正式な契約には別途お手続きが必要です。</p>
+            <label className="sales-option">
+              <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
+              <span>表示の料金で利用を希望し、運営者から上記メールアドレスへの連絡に同意します。</span>
+            </label>
+            <Message bad text={work.error} />
+            <div className="inline end">
+              <button type="button" className="btn" disabled={work.working} onClick={() => setOpen(false)}>
+                キャンセル
+              </button>
+              <button className="btn primary" disabled={!agree || work.working}>
+                この内容で申し込む
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </Panel>
+  );
+}
 export function Plan() {
   const { s, manage, act, ask, notify } = useDesk();
   const { tier, cycle } = s.settings,
@@ -68,6 +196,7 @@ export function Plan() {
   return (
     <>
       <PageTitle title="プラン管理" desc="料金プランの確認と変更を行います。" />
+      <Reservation />
       <div className="split even level">
         <Panel title="現在のプラン">
           <div className="stack">
@@ -115,7 +244,11 @@ export function Plan() {
       </div>
       <Panel
         title="プラン一覧"
-        desc={manage ? undefined : "プランの変更は、事業所管理者のみ行えます。"}
+        desc={
+          manage
+            ? "検証版で試すプランを選びます。正式版の事前申込とは別です。"
+            : "プランの変更は、事業所管理者のみ行えます。"
+        }
         actions={
           <>
             <small className="muted">年額（1年分を一括）は{yearlyOff}%お得です</small>

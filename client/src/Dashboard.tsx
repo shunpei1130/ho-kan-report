@@ -60,7 +60,7 @@ const guide = [
   ["計画・退会", "プランの確認と変更は「プラン管理」、事業所の退会は「マスタ設定」の一番下から行います。"],
 ];
 export function Dashboard() {
-  const { s, status } = useDesk();
+  const { s, status, manage } = useDesk();
   const all = s.orders.filter((o) => status.has(o.id)),
     tally = (key: string) => all.filter((o) => status.get(o.id)?.key === key).length;
   const recent = [...all].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
@@ -172,6 +172,11 @@ export function Dashboard() {
               <A className="btn sm-btn" to="/plan">
                 プラン管理を見る
               </A>
+              {manage && !s.demo && (
+                <A className="btn primary sm-btn" to="/plan">
+                  {s.interest ? "事前申込の内容を見る" : "有料利用の事前申込"}
+                </A>
+              )}
             </div>
           </Panel>
           <Panel title="クイックアクション">

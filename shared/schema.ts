@@ -143,7 +143,41 @@ export const tiers: Tier[] = [
   { name: "スタンダード", patients: 50, orders: Infinity, ocr: 50, monthly: 980, annual: yearly(980) },
   { name: "無制限", patients: Infinity, orders: Infinity, ocr: Infinity, monthly: 5000, annual: yearly(5000) },
 ];
-export const policy = "検証版 1.1";
+export const policy = "検証版 1.2";
+export const stages = ["未対応", "連絡済み", "商談中", "契約意思を確認", "対応終了"] as const;
+export type Interest = {
+  at: string;
+  name: string;
+  email: string;
+  tier: 1 | 2;
+  cycle: "月払い" | "年払い";
+  price: number;
+};
+export type SalesRecord = {
+  interest?: Interest;
+  stage?: (typeof stages)[number];
+  memo?: string;
+  version?: number;
+  lastDay?: string;
+};
+export type Customer = {
+  id: string;
+  name: string;
+  contact: string;
+  email: string;
+  created: string;
+  trial: string;
+  plan: string;
+  logins: number;
+  patients: number;
+  orders: number;
+  ocr: number;
+  last: string;
+  interest?: Interest;
+  stage: (typeof stages)[number];
+  memo: string;
+  version: number;
+};
 export const ruleLink = "https://kouseikyoku.mhlw.go.jp/tokaihokuriku/000433602.pdf";
 export const soonDays = 30;
 export const pageSizes = [10, 20, 50, 100] as const;
@@ -779,6 +813,7 @@ export type State = Pick<
   } | null;
   notices: Notice[];
   usage: Usage;
+  interest?: Interest;
   locked: boolean;
   demo: boolean;
   today: string;

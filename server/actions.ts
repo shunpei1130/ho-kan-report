@@ -719,6 +719,38 @@ const handlers: Record<string, Handler> = {
       note("更新", "事業所", "事業所名を「" + name + "」に変更");
     },
   },
+  "plan.interest": {
+    who: "admin",
+    always: true,
+    run({ st, actor, b, data, note }) {
+      requireIt(!st.demoOwner, "デモでは事前申込できません。", 403);
+      const record = store.sales(st.id);
+      if (data.withdraw === true) {
+        requireIt(record.interest, "受付中の申込はありません。", 409);
+        delete record.interest;
+        note("更新", "プラン", "有料利用の事前申込を取り消し");
+      } else {
+        const { tier, cycle } = z
+          .object({
+            tier: z.union([z.literal(1), z.literal(2)]),
+            cycle: z.enum(["月払い", "年払い"]),
+            agree: z.literal(true),
+          })
+          .parse(data);
+        requireIt(!record.interest, "すでに事前申込を受け付けています。", 409);
+        requireIt(
+          b.patients.filter((p) => !p.deleted).length <= tiers[tier].patients,
+          "登録患者数に合ったプランを選択してください。",
+          409,
+        );
+        const { name, email } = profile(store.user(actor.id)!);
+        const price = cycle === "年払い" ? tiers[tier].annual : tiers[tier].monthly;
+        record.interest = { tier, cycle, price, at: stamp(), name, email };
+        note("登録", "プラン", "有料利用の事前申込：" + tiers[tier].name + "・" + cycle);
+      }
+      store.putSales(st.id, { ...record, stage: "未対応", version: (record.version ?? 0) + 1 });
+    },
+  },
   "plan.select": {
     who: "admin",
     always: true,

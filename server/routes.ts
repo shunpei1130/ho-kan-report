@@ -6,6 +6,7 @@ import {
   activeOrders,
   dateAt,
   feedbackKinds,
+  stages,
   isAdmin,
   livePatients,
   logInput,
@@ -575,13 +576,24 @@ export function registerRoutes(app: Express) {
     const input = z
       .object({
         key: z.string().max(200),
-        action: z.enum(["open", "notice", "remove", "erase"]),
+        action: z.enum(["open", "notice", "remove", "erase", "sales"]),
         title: z.string().trim().max(150).default(""),
         body: z.string().trim().max(4000).default(""),
         id: z.string().max(80).default(""),
       })
       .parse(req.body);
     requireIt(lookup("operator:" + input.key) === lookup("operator:" + secret), "運営者キーを確認してください。", 401);
+    if (input.action === "sales") {
+      const v = z
+        .object({
+          id: idSchema,
+          version: z.number().int().nonnegative(),
+          stage: z.enum(stages),
+          memo: z.string().trim().max(2000),
+        })
+        .parse(req.body);
+      store.editSales(v.id, v.version, v.stage, v.memo);
+    }
     if (input.action === "notice") {
       requireIt(input.title && input.body, "件名と内容を入力してください。");
       store.addNotice(input.title, input.body);
@@ -594,7 +606,7 @@ export function registerRoutes(app: Express) {
           .regex(/^[\dA-F]{9}$/, "受付番号を確認してください。")
           .parse(input.id),
       );
-    res.json({ contacts: store.contacts(), notices: store.notices() });
+    res.json({ customers: store.customers(), contacts: store.contacts(), notices: store.notices() });
   });
   app.use("/api", (_req, res) => {
     res.status(404).json({ message: "この操作は見つかりません。" });

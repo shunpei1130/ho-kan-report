@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { Trash2 } from "lucide-react";
-import { longStamp, type Notice } from "@shared/schema";
+import { longStamp, tiers, stages, dateAt, type Customer, type Notice } from "@shared/schema";
 import { rpc } from "@/lib/queryClient";
-import { A, Area, Confirm, Message, Panel, Spinner, Text, useWork, Wordmark } from "./ui";
+import { A, Area, Confirm, Message, Modal, Panel, Spinner, Text, useWork, Wordmark } from "./ui";
 import { PasswordInput } from "./Entry";
 import "./public.css";
 
@@ -16,7 +16,158 @@ type Letter = {
   subject?: string;
   station?: string;
 };
-type Desk = { contacts: Letter[]; notices: Notice[] };
+type Desk = { contacts: Letter[]; notices: Notice[]; customers: Customer[] };
+function Sales({
+  rows,
+  refresh,
+  save,
+}: {
+  rows: Customer[];
+  refresh: () => void;
+  save: (row: Customer) => Promise<void>;
+}) {
+  const [filter, setFilter] = useState("全事業所"),
+    [q, setQ] = useState(""),
+    [edit, setEdit] = useState<Customer | null>(null),
+    work = useWork();
+  const shown = rows.filter(
+    (r) =>
+      (filter === "全事業所" ||
+        (filter === "申込あり" ? !!r.interest : filter === "未申込" ? !r.interest : r.stage === filter)) &&
+      [r.name, r.contact, r.email].join(" ").toLowerCase().includes(q.trim().toLowerCase()),
+  );
+  const applied = rows.filter((r) => r.interest).length;
+  return (
+    <Panel
+      title="営業・顧客管理"
+      desc="登録済みの事業所のみ。デモと閉鎖済みの事業所は除いています。"
+      actions={
+        <button className="btn sm-btn" onClick={refresh}>
+          一覧を更新
+        </button>
+      }
+    >
+      <div className="stack">
+        <div className="sales-counts">
+          {[
+            ["登録事業所", rows.length],
+            ["翌日以降の再利用", rows.filter((r) => r.last > r.created).length],
+            ["事前申込", applied],
+            ["契約意思を確認", rows.filter((r) => r.stage === "契約意思を確認").length],
+          ].map(([k, v]) => (
+            <div key={k}>
+              <small>{k}</small>
+              <b>
+                {v} <small>件</small>
+              </b>
+            </div>
+          ))}
+        </div>
+        <div className="sales-search">
+          <input
+            type="search"
+            aria-label="事業所・担当者を検索"
+            placeholder="事業所名・担当者・メールで検索"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          <select aria-label="申込・対応状況で絞り込み" value={filter} onChange={(e) => setFilter(e.target.value)}>
+            {["全事業所", "申込あり", "未申込", ...stages].map((f) => (
+              <option key={f}>{f}</option>
+            ))}
+          </select>
+        </div>
+        <small className="muted">
+          {shown.length}件を表示 ・
+          ログインは累計（登録時を除く）、患者と指示書は現在の登録数、OCRは今月の成功回数です。事前申込は契約や入金ではありません。
+        </small>
+        {!shown.length && <p className="none">該当する事業所はありません。</p>}
+        {shown.map((r) => (
+          <article className="customer" key={r.id}>
+            <div className="inline">
+              <b>{r.name}</b>
+              <span className="tag blue">{r.stage}</span>
+              <button
+                className="btn sm-btn"
+                onClick={() => {
+                  work.setError("");
+                  setEdit(r);
+                }}
+              >
+                対応を記録
+              </button>
+            </div>
+            <p>
+              {r.contact}　{r.email}
+            </p>
+            <p className="muted">
+              登録 {r.created} ・ 無料期限 {r.trial}
+              {r.trial < dateAt() ? "（終了）" : ""} ・ 検証版：{r.plan}
+            </p>
+            <p className="sales-metrics">
+              ログイン {r.logins}回　患者 {r.patients}名　指示書 {r.orders}件　OCR {r.ocr}回　最終利用 {r.last}
+            </p>
+            {r.interest ? (
+              <p className="sales-applied">
+                <b>事前申込あり</b>　{tiers[r.interest.tier].name} ／ {r.interest.cycle}{" "}
+                {r.interest.price.toLocaleString("ja-JP")}円（税込）
+                <br />
+                {r.interest.at} 受付
+              </p>
+            ) : (
+              <p className="muted">事前申込なし</p>
+            )}
+            {r.memo && <p className="prose">営業メモ：{r.memo}</p>}
+          </article>
+        ))}
+      </div>
+      {edit && (
+        <Modal title="対応を記録" busy={work.working} onClose={() => setEdit(null)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              work.run(async () => {
+                await save(edit);
+                setEdit(null);
+              });
+            }}
+          >
+            <b>{edit.name}</b>
+            <label className="stack tight">
+              対応状況
+              <select
+                value={edit.stage}
+                onChange={(e) => setEdit({ ...edit, stage: e.target.value as Customer["stage"] })}
+              >
+                {stages.map((f) => (
+                  <option key={f}>{f}</option>
+                ))}
+              </select>
+            </label>
+            <Area
+              title="営業メモ"
+              value={edit.memo}
+              change={(memo) => setEdit({ ...edit, memo })}
+              maxLength={2000}
+              rows={5}
+              hint="運営者専用です。患者情報は入力しないでください。"
+            />
+            <Message bad text={work.error} />
+            <div className="inline end">
+              <button className="btn" type="button" disabled={work.working} onClick={() => setEdit(null)}>
+                キャンセル
+              </button>
+              <button className="btn primary" disabled={work.working}>
+                保存する
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </Panel>
+  );
+}
 // A page for whoever runs the service. The key is kept in memory only and is asked again after a reload.
 export function Operator() {
   const [key, setKey] = useState(""),
@@ -63,9 +214,32 @@ export function Operator() {
   return (
     <main className="work-main operator">
       <Wordmark />
-      <h1>運営者ページ</h1>
+      <div className="inline">
+        <h1>運営者ページ</h1>
+        <button
+          className="btn sm-btn"
+          disabled={working}
+          onClick={() => {
+            setKey("");
+            setDesk(null);
+            setDone("");
+            setDraft({ title: "", body: "" });
+            setErasing(null);
+          }}
+        >
+          閉じる
+        </button>
+      </div>
       <Message text={done} />
       <Message text={error} bad />
+      <Sales
+        rows={desk.customers}
+        refresh={() => send("open")}
+        save={async ({ id, version, stage, memo }) => {
+          setDesk(await rpc<Desk>("/operator", { key, action: "sales", id, version, stage, memo }));
+          setDone("対応状況と営業メモを保存しました。");
+        }}
+      />
       <Panel title="お知らせの公開" desc="すべての事業所の「お知らせ」に表示されます。">
         <form
           className="stack"

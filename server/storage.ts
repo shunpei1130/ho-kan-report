@@ -8,6 +8,11 @@ import { randomBytes, createCipheriv, createDecipheriv, createHmac, scryptSync, 
 import { deflateSync, inflateSync } from "node:zlib";
 import {
   audit,
+  activeOrders,
+  tiers,
+  stages,
+  type SalesRecord,
+  type Customer,
   branches,
   consents,
   dateAt,
@@ -89,6 +94,7 @@ function connect(source: string | Buffer) {
       "CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,station TEXT NOT NULL,data BLOB NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS consents(id INTEGER PRIMARY KEY AUTOINCREMENT,station TEXT NOT NULL,data BLOB NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS notices(id TEXT PRIMARY KEY,data BLOB NOT NULL);" +
+      "CREATE TABLE IF NOT EXISTS sales(station TEXT PRIMARY KEY REFERENCES stations(id) ON DELETE CASCADE,data BLOB NOT NULL);" +
       "CREATE INDEX IF NOT EXISTS station_members ON memberships(station);CREATE INDEX IF NOT EXISTS org_branches ON branches(org);" +
       "CREATE INDEX IF NOT EXISTS audit_station ON audit(station);CREATE INDEX IF NOT EXISTS consent_station ON consents(station);",
   );
@@ -510,6 +516,7 @@ export const store = {
     for (const m of people) this.leave(m.user, m.station);
     for (const table of [originals, audit, consents, branches])
       database().delete(table).where(inArray(table.station, gone)).run();
+    for (const id of gone) connection().sql.prepare("DELETE FROM sales WHERE station=?").run(id);
     database().delete(stations).where(inArray(stations.id, gone)).run();
     const used = database().select({ org: branches.org }).from(branches);
     database().delete(organizations).where(notInArray(organizations.id, used)).run();
@@ -585,6 +592,62 @@ export const store = {
     );
   },
   // ---- Messages to and from the operator ----
+  sales(id: string): SalesRecord {
+    const data = connection().sql.prepare("SELECT data FROM sales WHERE station=?").pluck().get(id) as
+      Buffer | undefined;
+    return data ? read<SalesRecord>("sales/" + id, data) : {};
+  },
+  putSales(id: string, value: SalesRecord) {
+    connection()
+      .sql.prepare("INSERT INTO sales(station,data) VALUES(?,?) ON CONFLICT(station) DO UPDATE SET data=excluded.data")
+      .run(id, seal("sales/" + id, value));
+  },
+  editSales(id: string, version: number, stage: Customer["stage"], memo: string) {
+    const st = this.station(id);
+    requireIt(st && !st.demoOwner && !book(st).closed, "対象の事業所が見つかりません。", 404);
+    const record = this.sales(id);
+    requireIt((record.version ?? 0) === version, "別の更新があります。一覧を更新してからやり直してください。", 409);
+    this.putSales(id, { ...record, stage, memo, version: version + 1 });
+  },
+  customers(): Customer[] {
+    const result: Customer[] = [];
+    for (const st of database().select().from(stations).all()) {
+      if (st.demoOwner) continue;
+      const b = book(st);
+      if (b.closed) continue;
+      const { interest, stage = stages[0], memo = "", version = 0, lastDay = "" } = this.sales(st.id);
+      const admin = this.members(st.id).find((m) => m.enabled && isAdmin(m.role));
+      let last = lastDay || b.createdAt,
+        logins = 0;
+      for (const row of database().select({ data: audit.data }).from(audit).where(eq(audit.station, st.id)).all()) {
+        const item = read<AuditItem>("a/" + st.id, row.data);
+        if (item.action === "ログイン") logins++;
+        if (item.at.slice(0, 10) > last) last = item.at.slice(0, 10);
+      }
+      const counts = usage(b);
+      result.push({
+        id: st.id,
+        name: b.settings.name,
+        contact: interest?.name ?? admin?.name ?? "",
+        email: interest?.email ?? admin?.email ?? "",
+        created: b.createdAt,
+        trial: b.trialEnd,
+        plan: tiers[b.settings.tier].name,
+        logins,
+        last,
+        patients: counts.patients,
+        orders: activeOrders(b).length,
+        ocr: counts.ocr,
+        interest,
+        stage,
+        memo,
+        version,
+      });
+    }
+    return result.sort(
+      (a, b) => (b.interest?.at ?? "").localeCompare(a.interest?.at ?? "") || b.last.localeCompare(a.last),
+    );
+  },
   contact(input: object) {
     const id = uid();
     database()
@@ -669,7 +732,10 @@ export const store = {
     const members = this.members(st.id);
     const mine = this.openStations(actor.id);
     const { saved: _saved, ...org } = this.org(st.id);
+    const sales = st.demoOwner ? {} : this.sales(st.id);
+    if (!st.demoOwner && sales.lastDay !== today) this.putSales(st.id, { ...sales, lastDay: today });
     return {
+      interest: admin ? sales.interest : undefined,
       settings: b.settings,
       code: admin ? b.code : "",
       createdAt: b.createdAt,

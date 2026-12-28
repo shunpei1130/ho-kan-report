@@ -27,6 +27,51 @@ async function act(desk: Browser, action: string, data: object) {
   return desk.json("action", { action, data, revision });
 }
 
+test("事前申込は管理者のみ、課金やプラン変更を伴わず、営業メモは運営者だけに返す", async (t) => {
+  const open = await serve(t, app),
+    owner = open(),
+    staff = open(),
+    demo = open(),
+    op = open();
+  const email = "sales@example.org",
+    key = process.env.SHIORI_OPERATOR_KEY;
+  await signUp(owner, "申込 太郎", email, { station: "事前申込検証" });
+  const s = await state(owner);
+  await signUp(staff, "試験 職員", "sales-staff@example.org", { join: true, code: s.code });
+  await demo.json("auth/demo", {});
+  const action = "plan.interest",
+    data = { tier: 1, cycle: "年払い", price: 1, agree: true };
+  for (const member of [demo, staff])
+    await member.refused(403, "action", { action, data, revision: (await state(member)).revision });
+  await owner.refused(400, "action", { action, data: { ...data, agree: false }, revision: (await state(owner)).revision });
+  await act(owner, action, data);
+  const now = await state(owner);
+  assert.equal(now.interest?.price, 9408);
+  assert.equal(now.settings.tier, s.settings.tier);
+  assert.equal(now.trialEnd, s.trialEnd);
+  assert.equal((await state(staff)).interest, undefined);
+  await owner.refused(409, "action", { action, data, revision: now.revision });
+  await owner.json("auth/logout", {});
+  await owner.json("auth/login", { email, password });
+  const desk = async () => (await op.json("operator", { key, action: "open" })).customers;
+  const rows = await desk();
+  const demoId = (await state(demo)).station;
+  assert.ok(!rows.some((r: any) => r.id === demoId));
+  const row = rows.find((r: any) => r.id === s.station);
+  assert.equal(row.logins, 1);
+  assert.equal(row.interest.email, email);
+  assert.equal(row.last, dateAt());
+  const save = { key, action: "sales", id: s.station, version: row.version, memo: "運営者だけの記録", stage: "商談中" };
+  await op.json("operator", save);
+  await op.refused(409, "operator", save);
+  assert.ok(!JSON.stringify(await state(owner)).includes(save.memo));
+  await act(owner, action, { withdraw: true });
+  const after = (await desk()).find((r: any) => r.id === s.station);
+  assert.equal(after.interest, undefined);
+  assert.equal(after.memo, save.memo);
+  assert.equal(after.stage, "未対応");
+});
+
 test("ログインはCookieだけで保持し、アプリ以外からの要求を受け付けない", async (t) => {
   const open = await serve(t, app),
     desk = open();

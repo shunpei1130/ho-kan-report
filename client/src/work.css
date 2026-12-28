@@ -214,6 +214,96 @@ html:has(.desk) {
 .work-main.operator {
   max-width: 900px;
 }
+.reservation,
+.customer,
+.sales-option {
+  overflow-wrap: anywhere;
+}
+.sales-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid #d6e3e1;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.sales-option:has(:checked) {
+  border-color: #00847a;
+  background: #f1faf7;
+}
+.sales-option input {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  accent-color: #00847a;
+}
+.sales-counts,
+.sales-search {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+.sales-counts > div,
+.sales-metrics {
+  background: #f0f7f6;
+  border-radius: 8px;
+  padding: 12px;
+  color: #244953;
+}
+.sales-counts b {
+  display: block;
+  font-size: 24px;
+  line-height: 1.4;
+}
+.sales-counts small {
+  font-size: 12px;
+}
+.sales-search {
+  grid-template-columns: 1fr auto;
+}
+.sales-search input,
+.sales-search select,
+.operator select {
+  min-width: 0;
+  border: 1px solid #c8d9d7;
+  border-radius: 8px;
+  padding: 10px;
+  background: white;
+  color: #16394b;
+  font: inherit;
+}
+.customer {
+  border-top: 1px solid #d6e3e1;
+  padding-top: 18px;
+  display: grid;
+  gap: 8px;
+  font-size: 14px;
+  min-width: 0;
+}
+.customer .inline {
+  flex-wrap: wrap;
+}
+.customer .inline > b {
+  font-size: 17px;
+}
+.customer button {
+  margin-left: auto;
+}
+.sales-applied {
+  color: #006c60;
+}
+@media (max-width: 640px) {
+  .sales-counts {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .sales-search {
+    grid-template-columns: 1fr;
+  }
+  .customer .inline > b {
+    width: 100%;
+  }
+}
 .page-title {
   flex-wrap: wrap;
   gap: 12px 20px;
