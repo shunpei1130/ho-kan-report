@@ -1,0 +1,14 @@
+.git
+.private
+.test
+.env*
+*.db*
+*.sqlite*
+*.pem
+*.key
+.venv
+__pycache__
+node_modules
+dist
+tests
+*.log
