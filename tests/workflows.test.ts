@@ -36,6 +36,7 @@ import {
   span,
   stamp,
   statuses,
+  tiers,
   usage,
   type Order,
   type Patient,
@@ -444,6 +445,31 @@ test("重複した患者を見つけて統合し、指示書・依頼文・メ�
   await assert.rejects(a.run("patient.restore", { ids: [twin.id] }), refused(400, /統合した患者/));
 });
 
+test("料金は50名まで月980円、51名以上は月5,000円で、年額は12か月分の0.8倍", () => {
+  assert.deepEqual(
+    tiers.map((t) => [t.name, t.patients, t.monthly, t.annual]),
+    [
+      ["トライアル", 5, 0, 0],
+      ["スタンダード", 50, 980, 9408],
+      ["無制限", Infinity, 5000, 48000],
+    ],
+  );
+});
+
+test("スタンダードは50名まで登録でき、51人目からは無制限で登録する", async () => {
+  // The practice starts with one patient, so 49 more reach the limit.
+  const a = organization((b) => b.patients.push(...Array.from({ length: 48 }, (_, i) => patient("試験" + i))));
+  await a.run("plan.select", { tier: 1, cycle: "月払い" });
+  await a.run("patient.save", { value: entry("五十") });
+  assert.equal(a.now().usage.patients, 50);
+  await assert.rejects(a.run("patient.save", { value: entry("五十一") }), refused(409, /上限（50名）/));
+  await a.run("plan.select", { tier: 2, cycle: "月払い" });
+  await a.run("patient.save", { value: entry("五十一") });
+  assert.equal(a.now().usage.patients, 51);
+  await assert.rejects(a.run("plan.select", { tier: 1, cycle: "月払い" }), refused(409, /上限を超えて/));
+  await assert.rejects(a.run("plan.select", { tier: 3, cycle: "月払い" }));
+});
+
 test("トライアルの上限、プロモコード、プラン変更、解約の予約と取り消し", async () => {
   const a = organization();
   const rows = ["一", "二", "三", "四", "五"].map((n) => entry("試験" + n));
@@ -585,6 +611,20 @@ test("以前の形式の台帳を失わずに変換する", () => {
   assert.equal(b.kinds.length, 5);
   assert.deepEqual([b.letters.length, b.history.length], [1, 1]);
   assert.equal(normalizeBook(b), b);
+});
+
+test("以前の4つのプランを新しい3つのプランに引き継ぎ、始まっている無料期間は縮めない", () => {
+  const kept = [0, 1, 2, 3].map((tier) => {
+    const b = practice();
+    return normalizeBook({ ...b, format: 2, trialEnd: "2027-12-01", settings: { ...b.settings, tier } });
+  });
+  assert.deepEqual(
+    kept.map((b) => [tiers[b.settings.tier].name, b.trialEnd, b.format]),
+    ["トライアル", "スタンダード", "スタンダード", "無制限"].map((name) => [name, "2027-12-01", 3]),
+  );
+  // Reading the same book again must not move its plan a second time.
+  assert.equal(normalizeBook(kept[2]).settings.tier, 1);
+  assert.equal(practice().trialEnd, shift(dateAt(), 30));
 });
 
 test("JSONバックアップを復元すると、同じ記録は上書きし、ほかの記録は残す", async () => {

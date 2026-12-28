@@ -194,7 +194,8 @@
 }
 .hero-checks {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 5px 20px;
   align-items: center;
   margin: 16px 0 0 4px;
   color: #566976;
@@ -374,30 +375,72 @@
 }
 .price-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+  max-width: 1080px;
+  margin: auto;
 }
 .price-grid article {
+  position: relative;
+  display: flex;
+  flex-direction: column;
   background: white;
   border: 1px solid #1740301e;
   border-radius: 16px;
-  padding: 30px 26px;
+  padding: 30px 28px;
+}
+.price-grid article.main {
+  border-color: var(--teal);
+  box-shadow: inset 0 0 0 1px var(--teal);
+}
+/* Sits in the gap between the trial and the flat price that follows it. */
+.price-next {
+  position: absolute;
+  top: 50%;
+  left: -13px;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--teal);
+  color: white;
+  transform: translate(-50%, -50%);
 }
 .price-grid article ul {
-  margin-top: 9px;
+  display: grid;
+  gap: 5px;
+  margin: 19px 0 25px;
   padding: 0;
   list-style: none;
   font-size: 14px;
-  line-height: 1.85;
-  color: #46656b;
+  color: #3f5d64;
+}
+.price-grid article li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.price-grid article li svg {
+  flex: none;
+  width: 15px;
+  color: var(--teal);
 }
 .price-grid article h3 {
   font-size: 18px;
 }
 .price {
-  margin: 25px 0 26px;
+  margin-top: 15px;
   line-height: 1.2;
   font-weight: 650;
+}
+.price-sub {
+  margin: 7px 0 0;
+  color: #46656b;
+  font-size: 13px;
+}
+.price-sub span {
+  display: inline-block;
 }
 .price b {
   font-size: 36px;
@@ -410,6 +453,7 @@
 }
 .price-grid .btn {
   width: 100%;
+  margin-top: auto;
   padding-inline: 10px;
   height: 46px;
 }
@@ -679,21 +723,13 @@
   .hero-checks {
     font-size: 11px;
     margin-left: 0;
-    gap: 13px;
+    gap: 5px 13px;
   }
   .hero-checks span {
     gap: 4px;
   }
   .lp-cta {
     gap: 11px;
-  }
-  .price-grid {
-    grid-template-columns: repeat(2, 1fr);
-    max-width: 680px;
-    margin: auto;
-  }
-  .price-grid article {
-    padding: 25px;
   }
   .more-features {
     display: grid;
@@ -826,7 +862,7 @@
   }
   .hero-checks {
     margin-top: 12px;
-    gap: 15px;
+    gap: 5px 15px;
     font-size: 11.5px;
   }
   .hero-checks svg {
@@ -920,20 +956,42 @@
   }
   .pricing-section .center {
     font-size: 13px;
-    max-width: 280px;
+    max-width: 300px;
   }
   .price-grid {
-    gap: 10px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 28px 10px;
   }
   .price-grid article {
-    padding: 17px 11px;
+    padding: 18px 13px;
     border-radius: 12px;
   }
-  .price-grid article h3 {
-    font-size: 14px;
+  .price-grid article:first-child {
+    grid-column: 1 / -1;
+    padding-inline: 18px;
   }
+  .price-next {
+    top: -15px;
+    left: 50%;
+    width: 32px;
+    height: 32px;
+  }
+  .price-next svg {
+    width: 16px;
+    transform: rotate(90deg);
+  }
+  .price-grid article h3 {
+    font-size: 15px;
+  }
+  .price-sub,
   .price-grid article ul {
     font-size: 12px;
+  }
+  .price-grid article ul {
+    margin: 13px 0 17px;
+  }
+  .price-grid article li svg {
+    display: none;
   }
   .price-grid .btn {
     font-size: 12px;
@@ -947,7 +1005,7 @@
   }
   .price {
     font-size: 12px;
-    margin: 18px 0;
+    margin-top: 11px;
   }
   .price b {
     font-size: 24px;
@@ -1037,7 +1095,7 @@
     font-size: 11px;
   }
   .price-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .more-features {
     grid-template-columns: 1fr;

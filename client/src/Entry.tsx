@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, CirclePlay, Eye, EyeOff, LockKeyhole, UserRoundPlus } from "lucide-react";
 import { Redirect } from "wouter";
-import { roleNotes, type Role, type Start } from "@shared/schema";
+import { roleNotes, tiers, trialDays, type Role, type Start } from "@shared/schema";
 import { rpc } from "@/lib/queryClient";
 import { A, errMsg, F, Loading, Message, showProblem, Spinner, Text, useWork, Wordmark } from "./ui";
 import { Policy } from "./Public";
@@ -241,7 +241,11 @@ export function Register({ session, enter }: EntryProps) {
       send();
   };
   return (
-    <Page title="新規登録" desc="登録から1年間、患者5名まで無料で使えます。" foot={<DemoLink enter={enter} />}>
+    <Page
+      title="新規登録"
+      desc={`登録から${trialDays}日間、患者${tiers[0].patients}名まで無料で使えます。`}
+      foot={<DemoLink enter={enter} />}
+    >
       <form className="stack" onSubmit={submit} noValidate>
         <div className="tabs full" role="group" aria-label="登録方法">
           {["事業所を作成", "事業所に参加"].map((label, i) => (

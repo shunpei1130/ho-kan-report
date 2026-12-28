@@ -10,6 +10,7 @@ import {
   livePatients,
   longDate,
   longStamp,
+  trialDays,
   type AuditItem,
   type ConsentItem,
   type LogPage,
@@ -112,7 +113,9 @@ function StationForm({ close }: { close: () => void }) {
         }}
       >
         <p>
-          患者、指示書、スタッフ、プランは事業所ごとに分かれます。追加した事業所の管理者は自分になり、登録から1年間は無料で使えます。
+          患者、指示書、スタッフ、プランは事業所ごとに分かれます。追加した事業所の管理者は自分になり、登録から
+          {trialDays}
+          日間は無料で使えます。
         </p>
         <Text title="事業所名" req autoFocus maxLength={100} error={missing} {...put("name")} />
         <Text title="住所" maxLength={180} autoComplete="off" {...put("address")} />

@@ -79,7 +79,6 @@ export function openStorage(api = { del, get, head, list, put }) {
 // Runs once a day. Removes unused demos and closed practices, and returns their space.
 function tidy() {
   const removed = store.prune();
-  store.renew();
   store.compact(removed > 0);
   return { removed, used: store.fileIds() };
 }

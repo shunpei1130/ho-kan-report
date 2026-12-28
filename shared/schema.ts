@@ -133,11 +133,15 @@ export type Tier = {
   monthly: number;
   annual: number;
 };
+// A practice tries the service for 30 days, then pays one flat price up to 50 patients and another
+// above that. A year paid at once costs 20% less than twelve monthly payments.
+export const trialDays = 30;
+export const yearlyOff = 20;
+const yearly = (monthly: number) => (monthly * 12 * (100 - yearlyOff)) / 100;
 export const tiers: Tier[] = [
   { name: "トライアル", patients: 5, orders: 5, ocr: 5, monthly: 0, annual: 0 },
-  { name: "スタンダード30", patients: 30, orders: Infinity, ocr: 30, monthly: 5000, annual: 55000 },
-  { name: "スタンダード50", patients: 50, orders: Infinity, ocr: 50, monthly: 10000, annual: 110000 },
-  { name: "無制限", patients: Infinity, orders: Infinity, ocr: Infinity, monthly: 15000, annual: 165000 },
+  { name: "スタンダード", patients: 50, orders: Infinity, ocr: 50, monthly: 980, annual: yearly(980) },
+  { name: "無制限", patients: Infinity, orders: Infinity, ocr: Infinity, monthly: 5000, annual: yearly(5000) },
 ];
 export const policy = "検証版 1.1";
 export const ruleLink = "https://kouseikyoku.mhlw.go.jp/tokaihokuriku/000433602.pdf";
@@ -219,7 +223,7 @@ export function inclusiveMonthEnd(s: string, months: number) {
   const monthEnd = new Date(Date.UTC(y, m + months, 0)).getUTCDate();
   return new Date(Date.UTC(y, m + months - 1, Math.min(d - 1, monthEnd))).toISOString().slice(0, 10);
 }
-// The same day n months later: the trial that begins on Dec 25 is free until Dec 25.
+// The same day n months later, or the last day of that month if there is no such day.
 export function addMonths(s: string, months: number) {
   if (!dateValid(s)) return "";
   const [y, m, d] = s.split("-").map(Number);
@@ -550,10 +554,19 @@ export const standardTemplate = (): Template => ({
   standard: true,
 });
 
-// Bring a book written by the previous version up to date in memory. Nothing is removed, and
+// Bring a book written by an earlier version up to date in memory. Nothing is removed, and
 // the result is written back only when the practice next saves a change.
 export function normalizeBook(raw: any): Book {
-  if (raw.format >= 2) return raw;
+  if (raw.format >= 3) return raw;
+  const b = raw.format >= 2 ? (raw as Book) : separate(raw);
+  // Format 3 has one standard plan where there were two, for up to 30 and up to 50 patients.
+  // A trial that has already begun keeps the end date it was given.
+  b.settings.tier = [0, 1, 1, 2][b.settings.tier] ?? 0;
+  b.format = 3;
+  return b;
+}
+// Format 2 splits names into family and given names, and keeps requests apart from instructions.
+function separate(raw: any): Book {
   const b = raw as Book;
   const first = b.history?.at(-1)?.at?.slice(0, 10) || "";
   b.createdAt ||= [b.planStart || "", first].filter(dateValid).sort()[0] || dateAt();
@@ -610,7 +623,6 @@ export function normalizeBook(raw: any): Book {
   b.invites ??= [];
   b.backups ??= [];
   b.trialEnd ||= addMonths(b.createdAt, 12);
-  b.format = 2;
   return b;
 }
 

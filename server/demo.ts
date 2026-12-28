@@ -1,5 +1,4 @@
 import {
-  addMonths,
   blankOrder,
   blankPatient,
   dateAt,
@@ -11,6 +10,7 @@ import {
   splitName,
   stamp,
   standardTemplate,
+  trialDays,
   type Book,
   type Order,
   type Patient,
@@ -23,7 +23,7 @@ import { makeCode, store, uid, type Person } from "./storage";
 export function newBook(name: string, manager = "", email = ""): Book {
   const today = dateAt();
   return {
-    format: 2,
+    format: 3,
     createdAt: today,
     settings: {
       name,
@@ -47,8 +47,7 @@ export function newBook(name: string, manager = "", email = ""): Book {
     requests: [],
     invites: [],
     backups: [],
-    // The free trial runs for one year from registration.
-    trialEnd: addMonths(today, 12),
+    trialEnd: shift(today, trialDays),
     planStart: today,
     letters: [],
     history: [],

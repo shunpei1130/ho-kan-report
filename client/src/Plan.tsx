@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check } from "lucide-react";
-import { longDate, periodEnd, planEnd, tiers, type Tier } from "@shared/schema";
+import { longDate, periodEnd, planEnd, tiers, yearlyOff, type Tier } from "@shared/schema";
 import { Message, PageTitle, Panel, Spinner, useDesk, useWork } from "./ui";
 import { Meter } from "./Dashboard";
 
@@ -9,7 +9,7 @@ export const yen = (n: number) => "¥" + n.toLocaleString("ja-JP");
 export const cycleName = (c: Cycle) => (c === "年払い" ? "年額" : "月額");
 const priceOf = (t: Tier, c: Cycle) => (c === "年払い" ? t.annual : t.monthly);
 const featuresOf = (t: Tier) => [
-  "患者" + (Number.isFinite(t.patients) ? t.patients + "名まで" : "無制限"),
+  "患者" + (Number.isFinite(t.patients) ? t.patients + "名まで" : `無制限（${tiers[1].patients + 1}名以上も定額）`),
   "指示書" + (Number.isFinite(t.orders) ? "月" + t.orders + "件まで" : "無制限"),
   "OCR" + (Number.isFinite(t.ocr) ? "月" + t.ocr + "回まで" : "無制限"),
   "依頼文作成無制限",
@@ -118,7 +118,7 @@ export function Plan() {
         desc={manage ? undefined : "プランの変更は、事業所管理者のみ行えます。"}
         actions={
           <>
-            <small className="muted">年額は1ヶ月分お得です</small>
+            <small className="muted">年額（1年分を一括）は{yearlyOff}%お得です</small>
             <div className="tabs" role="group" aria-label="料金の表示">
               {(["月払い", "年払い"] as const).map((c) => (
                 <button
@@ -147,11 +147,13 @@ export function Plan() {
                     <strong>{yen(priceOf(t, shown))}</strong>
                     {cycleName(shown)}
                   </p>
-                  {!i && (
-                    <small className="muted">
-                      {trialOver ? longDate(s.trialEnd) + "に終了" : longDate(s.trialEnd) + "まで無料"}
-                    </small>
-                  )}
+                  <small className="muted">
+                    {i
+                      ? shown === "年払い"
+                        ? `1か月あたり${yen(t.annual / 12)}`
+                        : `年額なら${yen(t.annual)}`
+                      : longDate(s.trialEnd) + (trialOver ? "に終了" : "まで無料")}
+                  </small>
                   <ul>
                     {featuresOf(t).map((text) => (
                       <li key={text}>

@@ -1,8 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
-import { defaultKinds, roleNotes, span } from "@shared/schema";
+import { defaultKinds, roleNotes, span, tiers, trialDays, yearlyOff } from "@shared/schema";
 import { A, PageTitle } from "./ui";
+import { yen } from "./Plan";
 import { Policy } from "./Public";
+
+const [trial, standard, unlimited] = tiers;
 
 const Steps = ({ list }: { list: ReactNode[] }) => (
   <ol>
@@ -282,8 +285,11 @@ const guide: [id: string, title: string, body: ReactNode][] = [
       </p>
       <Points
         list={[
-          "トライアルは、登録から1年間無料です。患者は5名、指示書とOCRはそれぞれ月5件・月5回まで使えます。",
-          "無料期間が終わると、閲覧とデータの出力だけができます。プランを選ぶと、続きから使えます。",
+          `${trial.name}は、登録から${trialDays}日間無料です。患者は${trial.patients}名、指示書とOCRはそれぞれ月${trial.orders}件・月${trial.ocr}回まで使えます。終了日は「プラン管理」に表示されます。`,
+          `${standard.name}は、患者${standard.patients}名まで一律で月額${yen(standard.monthly)}です。指示書の数に上限はなく、OCRは月${standard.ocr}回まで使えます。`,
+          `患者が${standard.patients + 1}名以上のときは、${unlimited.name}（月額${yen(unlimited.monthly)}）を選びます。患者が増えても料金は変わりません。`,
+          `年額は、1年分を一括で支払う料金です。月額の12か月分より${yearlyOff}%安く、${standard.name}は${yen(standard.annual)}、${unlimited.name}は${yen(unlimited.annual)}です。`,
+          "無料期間が終わると、閲覧とデータの出力だけができます。プランを選ぶと、続きから使えます。自動で有料になることはありません。",
           "プロモコードを適用すると、無料期間が延びます。1つの事業所で1回だけ使えます。",
           "患者数は、削除していない患者の人数です。死亡・終了の患者も含みます。",
         ]}

@@ -13,13 +13,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { defaultKinds, policy, tiers } from "@shared/schema";
+import { defaultKinds, policy, tiers, trialDays, yearlyOff } from "@shared/schema";
 import { A, Area, Message, Modal, Spinner, Text, useWork, Wordmark } from "./ui";
 import { rpc } from "@/lib/queryClient";
 import type { EntryProps } from "./Entry";
 import "./public.css";
 
-const trial = tiers[0];
+const [trial, standard, unlimited] = tiers;
+const amount = (n: number) => n.toLocaleString("ja-JP");
 const sections = [
   ["features", "主な機能"],
   ["guide", "使い方"],
@@ -48,7 +49,15 @@ const faqs = [
   ],
   [
     "無料で使える範囲を教えてください。",
-    `登録から1年間、患者${trial.patients}名まで無料です。指示書の作成は月${trial.orders}件、書類の読み取りは月${trial.ocr}回まで使えます。クレジットカードの登録は不要です。`,
+    `登録から${trialDays}日間、患者${trial.patients}名まで無料です。指示書の作成は月${trial.orders}件、書類の読み取りは月${trial.ocr}回まで使えます。クレジットカードの登録は不要です。`,
+  ],
+  [
+    "お試し期間が終わるとどうなりますか？",
+    `自動で有料になることはありません。登録した内容は残り、閲覧とデータの出力だけができます。続けて使うときは、プラン管理でスタンダード（月額${amount(standard.monthly)}円）か無制限（月額${amount(unlimited.monthly)}円）を選んでください。`,
+  ],
+  [
+    `患者が${standard.patients}名を超えたらどうなりますか？`,
+    `${standard.patients + 1}人目を登録する前に、プラン管理で無制限（月額${amount(unlimited.monthly)}円）に変更してください。その後は、患者が増えても料金は変わりません。プランが自動で切り替わることはありません。`,
   ],
   [
     "実際の患者情報を使えますか？",
@@ -280,11 +289,15 @@ export function Landing({ session, enter }: EntryProps) {
               <div className="hero-checks">
                 <span>
                   <Check />
-                  患者{trial.patients}名まで1年間無料
+                  {trialDays}日間無料でお試し
                 </span>
                 <span>
                   <Check />
                   クレジットカード不要
+                </span>
+                <span>
+                  <Check />
+                  患者{standard.patients}名まで月額{amount(standard.monthly)}円
                 </span>
               </div>
               <Message text={error} bad />
@@ -365,7 +378,11 @@ export function Landing({ session, enter }: EntryProps) {
               <span>PRICING</span>
               <h2>料金プラン</h2>
             </div>
-            <p className="center">事業所ごとの登録患者数で選べます。スタッフの人数による追加料金はありません。</p>
+            <p className="center">
+              {`${trialDays}日間のお試しのあとは、患者${standard.patients}名まで一律で月額${amount(standard.monthly)}円です。`}
+              <br className="phone" />
+              スタッフの人数による追加料金はありません。
+            </p>
             <div className="cycle" role="group" aria-label="支払い方法">
               {["月払い", "年払い"].map((label, i) => (
                 <button key={label} aria-pressed={annual === !!i} onClick={() => setAnnual(!!i)}>
@@ -375,17 +392,39 @@ export function Landing({ session, enter }: EntryProps) {
             </div>
             <div className="price-grid">
               {tiers.map((t, i) => (
-                <article key={t.name}>
+                <article key={t.name} className={i === 1 ? "main" : ""}>
+                  {i === 1 && (
+                    <span className="price-next" aria-hidden="true">
+                      <ArrowRight size={18} />
+                    </span>
+                  )}
                   <h3>{t.name}</h3>
-                  <ul>
-                    <li>患者{isFinite(t.patients) ? t.patients + "名まで" : "数は無制限"}</li>
-                    <li>指示書{isFinite(t.orders) ? "は月" + t.orders + "件まで" : "は無制限"}</li>
-                    <li>読み取り{isFinite(t.ocr) ? "は月" + t.ocr + "回まで" : "は無制限"}</li>
-                  </ul>
                   <div className="price">
-                    <b>{(annual ? t.annual : t.monthly).toLocaleString("ja-JP")}</b> 円{" "}
-                    <small>{i ? "/ " + (annual ? "年" : "月") : "/ 1年間"}</small>
+                    <b>{amount(annual ? t.annual : t.monthly)}</b> 円{" "}
+                    <small>/ {i ? (annual ? "年" : "月") : trialDays + "日間"}</small>
                   </div>
+                  <p className="price-sub">
+                    {!i
+                      ? "期間が終わっても、自動で課金されません"
+                      : annual
+                        ? `1か月あたり${amount(t.annual / 12)}円`
+                        : `年額一括なら${amount(t.annual)}円`}
+                    {!!i && <span>（{yearlyOff}%お得）</span>}
+                  </p>
+                  <ul>
+                    <li>
+                      <Check />
+                      {isFinite(t.patients) ? `患者${t.patients}名まで` : `患者${standard.patients + 1}名以上も定額`}
+                    </li>
+                    <li>
+                      <Check />
+                      指示書は{isFinite(t.orders) ? `月${t.orders}件まで` : "無制限"}
+                    </li>
+                    <li>
+                      <Check />
+                      読み取りは{isFinite(t.ocr) ? `月${t.ocr}回まで` : "無制限"}
+                    </li>
+                  </ul>
                   <A to="/register" className={i ? "btn outline" : "btn primary"} aria-label={t.name + "で始める"}>
                     無料で始める
                     <ChevronRight size={15} />
@@ -394,7 +433,7 @@ export function Landing({ session, enter }: EntryProps) {
               ))}
             </div>
             <p className="price-note">
-              税込の予定価格です。年払いは1ヶ月分お得です。検証版のため、どのプランでも請求は発生しません。登録後にプラン管理で変更できます。
+              税込の予定価格です。検証版のため、どのプランでも請求は発生しません。プランは、登録後に「プラン管理」で変更できます。
             </p>
           </div>
         </section>

@@ -20,7 +20,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { longDate, planEnd, policy, type State } from "@shared/schema";
+import { days, longDate, planEnd, policy, type State } from "@shared/schema";
 import { queryClient, rpc } from "@/lib/queryClient";
 import { A, errMsg, go, passGuard, useDesk, Wordmark } from "./ui";
 
@@ -51,7 +51,9 @@ export async function enterStation(station: string) {
   go("/dashboard", { force: true });
 }
 function Strip() {
-  const { s, act, ask, notify, leave } = useDesk();
+  const { s, manage, act, ask, notify, leave } = useDesk();
+  // The trial is short, so the person who can choose a plan is told a week before it ends.
+  const ending = manage && !s.demo && !s.locked && !s.settings.tier && days(s.trialEnd, s.today) <= 7;
   const reset = async () => {
     if (
       !(await ask({
@@ -86,6 +88,14 @@ function Strip() {
           <span>利用規約とプライバシーポリシーを更新しました。内容を確認して、同意してください。</span>
           <A className="link" to="/account">
             確認する
+          </A>
+        </div>
+      )}
+      {ending && (
+        <div className="strip warn" role="status">
+          <span>無料期間は{longDate(s.trialEnd)}までです。続けて使う場合は、プランを選択してください。</span>
+          <A className="link" to="/plan">
+            プランを選択
           </A>
         </div>
       )}

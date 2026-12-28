@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import Database from "better-sqlite3";
-import { dateAt, policy, type State } from "../shared/schema";
+import { dateAt, policy, shift, type State } from "../shared/schema";
 import { serve, type Browser } from "./browser";
 
 const temp = mkdtempSync(join(tmpdir(), "shiori-accounts-"));
@@ -69,7 +69,7 @@ test("事業所IDと招待リンクから参加し、役割と複数の事業所
   await signUp(admin, "管理 花子", "owner@example.org", { station: "ひなた訪問看護" });
   const s = await state(admin);
   assert.equal(s.me.role, "事業所管理者");
-  assert.equal(s.trialEnd.slice(5), dateAt().slice(5));
+  assert.equal(s.trialEnd, shift(dateAt(), 30));
   await clerk.refused(400, "auth/register", {
     ...{ name: "事務 太郎", email: "clerk@example.org", password, agree: true },
     ...{ join: true, code: "WRONG" },
