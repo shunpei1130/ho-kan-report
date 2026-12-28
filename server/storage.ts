@@ -153,10 +153,15 @@ function unlock(aad: string, coded: Buffer) {
   dec.setAuthTag(coded.subarray(12, 28));
   return Buffer.concat([dec.update(coded.subarray(28)), dec.final()]);
 }
-// Compressed data always starts with "x". Neither JSON nor a database does.
-const unpack = (plain: Buffer) => (plain[0] === 0x78 ? inflateSync(plain) : plain);
+// Compressed data always starts with "x", and a database never does.
+const unpack = (data: Buffer) => (data[0] === 0x78 ? inflateSync(data) : data);
+// The hosted version encrypts everything as one file. A record that starts with this mark
+// is not encrypted a second time.
+const mark = Buffer.from("shiori/plain/v1\n");
+const uncover = (id: string, kept: Buffer) =>
+  kept.subarray(0, mark.length).equals(mark) ? kept.subarray(mark.length) : unlock(id, kept);
 const seal = (id: string, value: any) => lock(id, Buffer.from(JSON.stringify(value)));
-const read = <T>(id: string, buf: Buffer): T => JSON.parse(unpack(unlock(id, buf)).toString("utf8"));
+const read = <T>(id: string, buf: Buffer): T => JSON.parse(uncover(id, buf).toString("utf8"));
 export const securePassword = (pw: string, salt = randomBytes(16).toString("hex")) =>
   salt + "." + scryptSync(pw, salt, 32, { N: 32768, maxmem: 64 * 1024 * 1024 }).toString("hex");
 export const verifyPassword = (pw: string, encoded: string) => {
