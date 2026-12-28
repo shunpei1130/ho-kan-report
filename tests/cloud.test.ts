@@ -11,43 +11,44 @@ process.env.BLOB_READ_WRITE_TOKEN = "test-only";
 process.env.CRON_SECRET = "test-cron";
 const { makeHandler, openStorage } = await import("../server/cloud");
 
-// Behaves like the storage service: the download address and the API label the same version
-// differently, an unchanged file is not sent again, and only the current version can be replaced.
+// Behaves like the storage service: the download address marks the label of a version as weak,
+// an unchanged file is not sent again, and only the current version can be replaced.
 function service() {
   let row: { bytes: Buffer; id: string } | null = null;
   const count = { sent: 0, head: 0, put: 0 };
   const fake = {
     count,
     conflicts: 0,
-    // Runs once in the middle of the next write, as another writer would.
+    // Runs once just before the next write, as another writer would.
     meanwhile: undefined as (() => Promise<unknown>) | undefined,
+    // Changes how the download address labels a version.
+    label: (id: string) => "W/" + id,
     get row() {
       return row;
     },
     api: {
       async get(_path: string, { ifNoneMatch }: { ifNoneMatch?: string }) {
         if (!row) return null;
-        const blob = { etag: `W/"${row.id}"` };
+        const blob = { etag: fake.label(row.id) };
         if (ifNoneMatch === blob.etag) return { statusCode: 304, stream: null, blob };
         count.sent++;
         return { statusCode: 200, stream: new Response(new Uint8Array(row.bytes)).body, blob };
       },
       async head() {
         count.head++;
-        const etag = row!.id,
-          other = fake.meanwhile;
-        fake.meanwhile = undefined;
-        await other?.();
-        return { etag };
+        return { etag: row!.id };
       },
       async put(_path: string, bytes: Buffer, { ifMatch }: { ifMatch?: string }) {
+        const other = fake.meanwhile;
+        fake.meanwhile = undefined;
+        await other?.();
         if (fake.conflicts > 0 || ifMatch !== row?.id) {
           fake.conflicts--;
           throw new BlobPreconditionFailedError();
         }
         // Neither the database format nor a name may be readable in the stored file.
         assert.ok(!bytes.includes("SQLite format") && !bytes.includes("佐藤"));
-        row = { bytes: Buffer.from(bytes), id: randomBytes(12).toString("hex") };
+        row = { bytes: Buffer.from(bytes), id: `"${randomBytes(12).toString("hex")}"` };
         count.put++;
         return { etag: row.id };
       },
@@ -144,17 +145,17 @@ test("クラウド版：変わっていないデータを読み直さず、別�
     from.json("action", { action, data, revision: ((await from.json("state")) as State).revision });
   const [first, second] = ((await desk.json("state")) as State).patients;
 
-  // Reading again sends nothing, and the server that saved last does not have to ask for the label.
-  Object.assign(fake.count, { sent: 0, head: 0 });
+  // Reading again sends nothing, and saving needs a single request to the storage API.
+  Object.assign(fake.count, { sent: 0, head: 0, put: 0 });
   for (let i = 0; i < 3; i++) await desk.json("state");
   await act(desk, "patient.status", { id: first.id, status: "入院中" });
-  assert.deepEqual([fake.count.sent, fake.count.head], [0, 0]);
+  assert.deepEqual(fake.count, { sent: 0, head: 0, put: 1 });
   await act(twin, "patient.status", { id: second.id, status: "終了" });
-  assert.equal(fake.count.head, 1);
+  assert.deepEqual([fake.count.head, fake.count.put], [0, 2]);
   let now: State = await desk.json("state");
   assert.deepEqual([now.patients[0].status, now.patients[1].status], ["入院中", "終了"]);
 
-  // Another server saves between the check and the write: the later request starts over.
+  // Another server saves between the read and the write: the later request starts over.
   const added = two();
   fake.meanwhile = () => added.json("auth/demo", {});
   await desk.json("feedback", { kind: "機能要望", subject: "件名", body: "架空の要望です。" });
@@ -169,4 +170,13 @@ test("クラウド版：変わっていないデータを読み直さず、別�
   assert.equal(new Set([...opened, now.station]).size, 5);
   now = await twin.json("state");
   assert.deepEqual([now.patients[0].status, now.patients[1].status], ["入院中", "終了"]);
+
+  // If the two labels ever stop matching, the storage API is asked for its own.
+  fake.label = (id) => "v2-" + id;
+  await act(desk, "patient.status", { id: first.id, status: "介入中" });
+  fake.count.head = 0;
+  await act(twin, "patient.status", { id: second.id, status: "介入中" });
+  assert.equal(fake.count.head, 1);
+  now = await desk.json("state");
+  assert.deepEqual([now.patients[0].status, now.patients[1].status], ["介入中", "介入中"]);
 });

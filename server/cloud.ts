@@ -30,11 +30,12 @@ export function openStorage(api = { get, head, put }) {
       const bytes = Buffer.from(await new Response(r.stream).arrayBuffer());
       return (kept = { bytes, web: r.blob.etag, etag: kept?.bytes.equals(bytes) ? kept.etag : undefined });
     },
-    async write(bytes: Buffer, base: Snapshot | null) {
-      let etag = base?.etag;
+    // The storage API uses the version label of the download address without its "weak" mark.
+    // If a write was refused, "careful" asks the API for its label instead of relying on that.
+    async write(bytes: Buffer, base: Snapshot | null, careful = false) {
+      let etag = base?.etag || (careful ? "" : base?.web.replace(/^W\//, ""));
       if (base && !etag) {
-        // The storage API labels versions differently from the download address. Ask for its label
-        // first, then make sure that the version it describes is still the one that was read.
+        // Make sure that the version it describes is still the one that was read.
         etag = (await api.head(path)).etag;
         if (!etag || !(await storage.read())?.bytes.equals(base.bytes)) throw new BlobPreconditionFailedError();
       }
@@ -126,7 +127,7 @@ export function makeHandler(storage = openStorage()) {
               before?.bytes ?? null,
               async () => (cron ? tidy() : await perform(req, res, url.pathname, body)),
               async (data) => {
-                if (res.statusCode < 400) await storage.write(data, before);
+                if (res.statusCode < 400) await storage.write(data, before, attempt > 1);
               },
             );
             res.end = end;

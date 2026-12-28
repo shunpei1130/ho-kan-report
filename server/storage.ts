@@ -5,6 +5,7 @@ import { and, desc, eq, inArray, like, lt, notInArray } from "drizzle-orm";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, createCipheriv, createDecipheriv, createHmac, scryptSync, timingSafeEqual } from "node:crypto";
+import { inflateSync } from "node:zlib";
 import {
   audit,
   branches,
@@ -118,7 +119,7 @@ export async function withSnapshot<T>(
 ) {
   if (!cloud || !configured) throw new Error("Cloud storage is not configured");
   const aad = "shiori/snapshot/v1";
-  const c = connect(bytes ? unlock(aad, bytes) : ":memory:");
+  const c = connect(bytes ? unpack(unlock(aad, bytes)) : ":memory:");
   try {
     const result = await scope.run(c, run);
     if (changes(c.sql) > c.base) {
@@ -152,8 +153,10 @@ function unlock(aad: string, coded: Buffer) {
   dec.setAuthTag(coded.subarray(12, 28));
   return Buffer.concat([dec.update(coded.subarray(28)), dec.final()]);
 }
+// Compressed data always starts with "x". Neither JSON nor a database does.
+const unpack = (plain: Buffer) => (plain[0] === 0x78 ? inflateSync(plain) : plain);
 const seal = (id: string, value: any) => lock(id, Buffer.from(JSON.stringify(value)));
-const read = <T>(id: string, buf: Buffer): T => JSON.parse(unlock(id, buf).toString("utf8"));
+const read = <T>(id: string, buf: Buffer): T => JSON.parse(unpack(unlock(id, buf)).toString("utf8"));
 export const securePassword = (pw: string, salt = randomBytes(16).toString("hex")) =>
   salt + "." + scryptSync(pw, salt, 32, { N: 32768, maxmem: 64 * 1024 * 1024 }).toString("hex");
 export const verifyPassword = (pw: string, encoded: string) => {
