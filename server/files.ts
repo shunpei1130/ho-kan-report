@@ -14,9 +14,9 @@ import {
   type Patient,
   type Request,
 } from "@shared/schema";
-import type { Work } from "./documents";
+import type { Paper, Work } from "./documents";
 import { parsePages } from "./language";
-import { cloud, Fail, requireIt, uid } from "./storage";
+import { cloud, Fail, requireIt, store, uid } from "./storage";
 
 // Rendering and OCR are heavy, so run only a few at once and load them on first use.
 let running = 0;
@@ -70,20 +70,22 @@ const validatedFiles = (data: unknown) => {
 export async function inspect(data: unknown): Promise<Binary[]> {
   const files = validatedFiles(data);
   if (!files.length) return [];
-  const { checks } = await task<{ checks: { type: string; pages: number }[] }>({
+  // The id is kept with the result, so that a repeated request does not store a second copy.
+  const { checks } = await task<{ checks: { type: string; pages: number; id?: string }[] }>({
     op: "check",
     data: files.map((f) => f.data),
   });
   return files.map((f, i) => {
     const body = Buffer.from(f.data, "base64");
-    const { type, pages } = checks[i];
+    const { type, pages } = checks[i],
+      id = (checks[i].id ??= uid());
     const title = f.name
       .replace(/[\\/:*?"<>|\x00-\x1f]/g, "")
       .replace(/\.[A-Za-z0-9]{1,8}$/, "")
       .trim()
       .slice(0, 90);
     return {
-      meta: { name: (title || "原本") + "." + suffixOf(type), id: uid(), size: body.length, pages, type },
+      meta: { name: (title || "原本") + "." + suffixOf(type), id, size: body.length, pages, type },
       body,
     };
   });
@@ -99,59 +101,61 @@ export async function scanUploads(data: unknown, mode: "patient" | "order") {
 }
 export const preview = (data: string, page: number, thumb: boolean) =>
   task<{ src: string; pages: number }>({ op: "preview", data, page, thumb });
+const render = (paper: Paper) => task<{ data: string }>({ op: "render", paper });
+// The papers of a demo are kept as text and drawn when someone opens them.
+export async function openOriginal(station: string, id: string) {
+  const bytes = await store.getFile(station, id);
+  if (bytes.toString("latin1", 0, 1) !== "{") return bytes;
+  return Buffer.from((await render(JSON.parse(bytes.toString()))).data, "base64");
+}
 
 export function renderLetter(r: Request) {
   const { station: s } = r;
-  return task<{ data: string }>({
-    op: "render",
-    paper: {
-      heading: r.method === "FAX" ? "FAX送付状" : "指示書発行のご依頼",
-      right: [longDate(r.createdAt)],
-      to: [r.clinic, r.doctor && r.doctor + " 先生"].filter(Boolean).join("　") || "主治医 先生",
-      from: [
-        s.name,
-        s.address,
-        s.phone && "電話：" + s.phone,
-        s.fax && "FAX：" + s.fax,
-        s.email && "メール：" + s.email,
-      ].filter(Boolean),
-      fields: [
-        ["患者氏名", r.patientName + " 様"],
-        ["生年月日", birthLine(r.birth)],
-        ["ご返信期限", longDate(r.due)],
-        ["連絡方法", r.method],
-      ],
-      title: "ご依頼内容",
-      body: r.body,
-    },
+  return render({
+    heading: r.method === "FAX" ? "FAX送付状" : "指示書発行のご依頼",
+    right: [longDate(r.createdAt)],
+    to: [r.clinic, r.doctor && r.doctor + " 先生"].filter(Boolean).join("　") || "主治医 先生",
+    from: [
+      s.name,
+      s.address,
+      s.phone && "電話：" + s.phone,
+      s.fax && "FAX：" + s.fax,
+      s.email && "メール：" + s.email,
+    ].filter(Boolean),
+    fields: [
+      ["患者氏名", r.patientName + " 様"],
+      ["生年月日", birthLine(r.birth)],
+      ["ご返信期限", longDate(r.due)],
+      ["連絡方法", r.method],
+    ],
+    title: "ご依頼内容",
+    body: r.body,
   });
 }
-export function orderSheet(
+export function orderPaper(
   p: Pick<Patient, "name" | "kana" | "birth" | "sex" | "address">,
   o: Pick<Order, "doctor" | "clinic" | "issued" | "start" | "end" | "raw">,
   heading: string,
-) {
-  return task<{ data: string }>({
-    op: "render",
-    paper: {
-      heading,
-      fields: [
-        ["患者氏名", p.name],
-        ["フリガナ", p.kana],
-        ["生年月日", jp(p.birth)],
-        ["性別", p.sex],
-        ["患者住所", p.address],
-        ["主たる傷病名", "高血圧症（架空）"],
-        ["医療機関名", o.clinic],
-        ["医師氏名", o.doctor],
-        ["指示日", jp(o.issued)],
-        ["指示期間", jp(o.start) + " 〜 " + jp(o.end)],
-      ],
-      title: "指示事項",
-      body: o.raw,
-    },
-  });
+): Paper {
+  return {
+    heading,
+    fields: [
+      ["患者氏名", p.name],
+      ["フリガナ", p.kana],
+      ["生年月日", jp(p.birth)],
+      ["性別", p.sex],
+      ["患者住所", p.address],
+      ["主たる傷病名", "高血圧症（架空）"],
+      ["医療機関名", o.clinic],
+      ["医師氏名", o.doctor],
+      ["指示日", jp(o.issued)],
+      ["指示期間", jp(o.start) + " 〜 " + jp(o.end)],
+    ],
+    title: "指示事項",
+    body: o.raw,
+  };
 }
+export const orderSheet = (...args: Parameters<typeof orderPaper>) => render(orderPaper(...args));
 // Fictional papers, so reading can be tried without a real patient's documents.
 export async function sample(mode: "patient" | "order") {
   const p = {
@@ -162,21 +166,18 @@ export async function sample(mode: "patient" | "order") {
     sex: "女性" as const,
   };
   if (mode === "patient") {
-    const { data } = await task<{ data: string }>({
-      op: "render",
-      paper: {
-        heading: "医療保険証 読み取り練習用",
-        fields: [
-          ["氏名", p.name],
-          ["フリガナ", p.kana],
-          ["生年月日", jp(p.birth)],
-          ["性別", p.sex],
-          ["住所", p.address],
-          ["電話番号", "000-0000-0100"],
-          ["保険者番号", "00000000"],
-          ["被保険者番号", "00001234"],
-        ],
-      },
+    const { data } = await render({
+      heading: "医療保険証 読み取り練習用",
+      fields: [
+        ["氏名", p.name],
+        ["フリガナ", p.kana],
+        ["生年月日", jp(p.birth)],
+        ["性別", p.sex],
+        ["住所", p.address],
+        ["電話番号", "000-0000-0100"],
+        ["保険者番号", "00000000"],
+        ["被保険者番号", "00001234"],
+      ],
     });
     return { name: "架空の医療保険証.pdf", data };
   }

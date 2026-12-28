@@ -374,7 +374,7 @@ const guide: [id: string, title: string, body: ReactNode][] = [
         ],
         [
           "ファイルを追加できない",
-          "写真（JPEG、PNG、WebP）かPDFを選んでください。PDFは1ファイル3MB、24ページまでです。",
+          "写真（JPEG、PNG、WebP）かPDFを選んでください。PDFは1ファイル3MB、24ページまでです。保存できる原本は、1事業所あたり合計300MBまでです。",
         ],
         [
           "「ほかの操作でデータが更新されました」と表示される",

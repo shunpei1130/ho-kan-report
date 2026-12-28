@@ -72,7 +72,6 @@ type Context = {
   actor: Actor;
   data: any;
   files: Binary[];
-  demo?: Awaited<ReturnType<typeof seed>>;
   out: Result;
   note: (action: string, target: string, detail: string) => void;
 };
@@ -829,10 +828,11 @@ const handlers: Record<string, Handler> = {
   "demo.reset": {
     who: "admin",
     always: true,
-    run({ b, st, demo, note }) {
-      requireIt(demo && st.demoOwner, "初期化できるのはデモだけです。", 403);
+    run({ b, st, note }) {
+      requireIt(st.demoOwner, "初期化できるのはデモだけです。", 403);
       store.clearDemo(st.id);
-      const code = b.code;
+      const demo = seed(),
+        code = b.code;
       Object.assign(b, demo.b, { code });
       for (const f of demo.files) store.putFile(st.id, f.meta.id, f.body);
       addColleagues(st.id);
@@ -869,7 +869,6 @@ export async function command(who: Actor, input: unknown): Promise<Result & { st
   // Decode attachments before the synchronous transaction; re-check account status,
   // ownership and revision afterwards. A failed validation leaves no orphan records.
   const files = action === "order.attach" || action === "order.save" ? await inspect(data.files ?? []) : [];
-  const demo = action === "demo.reset" && store.station(who.station)?.demoOwner ? await seed() : undefined;
   const out: Result = {};
   store.atomic(() => {
     const actor = store.session(who.key);
@@ -888,7 +887,7 @@ export async function command(who: Actor, input: unknown): Promise<Result & { st
       409,
     );
     const notes: [string, string, string][] = [];
-    handler.run({ b, st, actor, data, files, demo, out, note: (...args) => notes.push(args) });
+    handler.run({ b, st, actor, data, files, out, note: (...args) => notes.push(args) });
     for (const args of notes) store.log(st.id, actor, ...args);
     store.saveStation(st, b, !handler.loose);
   });

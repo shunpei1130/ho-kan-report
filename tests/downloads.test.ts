@@ -42,13 +42,17 @@ test("依頼文、原本、CSV、バックアップ、ログを、内容に合�
     );
     assert.equal(pdf.toString("ascii", 0, 5), "%PDF-");
   }
-  const original = s.orders.flatMap((o) => o.files)[0];
-  const source = await save(
-    { type: "original", id: original.id },
-    /^shiori-original-[a-f0-9]{8}\.pdf$/,
-    "application/pdf",
-  );
-  assert.equal(source.length, original.size);
+  const paper = async (id: string) =>
+    save({ type: "original", id }, /^shiori-original-[a-f0-9]{8}\.pdf$/, "application/pdf");
+  const drawn = await paper(s.orders.flatMap((o) => o.files)[0].id);
+  assert.equal(drawn.toString("ascii", 0, 5), "%PDF-");
+  // An uploaded original comes back exactly as it was.
+  const { id } = s.orders[5],
+    files = [{ name: "a.pdf", data: drawn.toString("base64") }];
+  const { state } = await desk.json("action", { action: "order.attach", data: { id, files }, revision: s.revision });
+  const original = (state as State).orders.find((o) => o.id === id)!.files[0];
+  assert.ok((await paper(original.id)).equals(drawn));
+  assert.equal(original.size, drawn.length);
 
   const [first, second] = s.patients;
   const chosen = await csv({ type: "patients", ids: [first.id] }, "patients-" + day);
@@ -71,7 +75,7 @@ test("依頼文、原本、CSV、バックアップ、ログを、内容に合�
   assert.equal(backup.requests.length, s.requests.length);
   assert.ok(!JSON.stringify(backup).includes(s.code));
 
-  // Every download of the practice's own data is recorded: two letters, one original, three CSV files, and
+  // Every download of the practice's own data is recorded: two letters, two originals, three CSV files, and
   // the two backups, which also appear in their own history. The blank samples are not.
   const after = (await desk.json("state")) as State;
   assert.deepEqual(
@@ -79,7 +83,7 @@ test("依頼文、原本、CSV、バックアップ、ログを、内容に合�
     ["JSONバックアップ", "CSVエクスポート"],
   );
   const log = await csv({ type: "audit", query: { action: "出力" } }, "audit-log-" + day);
-  assert.equal(log.trim().split("\r\n").length, 1 + 8);
+  assert.equal(log.trim().split("\r\n").length, 1 + 9);
   assert.match(await csv({ type: "consent" }, "consent-log-" + day), /バージョン/);
 
   // Another browser cannot reach these files.

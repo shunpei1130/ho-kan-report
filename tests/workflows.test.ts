@@ -329,8 +329,9 @@ test("事業所ごとにデータを分け、役割ごとに操作を制限す�
     id = uid(),
     bytes = Buffer.from("synthetic content");
   store.putFile(a.id, id, bytes);
-  assert.deepEqual(store.getFile(a.id, id), bytes);
-  assert.throws(() => store.getFile(b.id, id), refused(404));
+  assert.deepEqual(await store.getFile(a.id, id), bytes);
+  await assert.rejects(store.getFile(b.id, id), refused(404));
+  assert.throws(() => store.putFile(a.id, uid(), Buffer.alloc(300e6)), refused(507, /合計300MB/));
   await assert.rejects(b.run("patient.delete", { ids: [a.p.id] }), refused(404));
 
   const seen = store.state(b.nurse);

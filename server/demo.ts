@@ -16,7 +16,7 @@ import {
   type Patient,
   type Request,
 } from "@shared/schema";
-import { orderSheet, type Binary } from "./files";
+import { orderPaper, type Binary } from "./files";
 import { summarize } from "./language";
 import { makeCode, store, uid, type Person } from "./storage";
 
@@ -79,8 +79,9 @@ export function addColleagues(station: string) {
     else store.addUser(station, person, "", role);
   }
 }
-export function openDemo(owner: string, { b, files }: Awaited<ReturnType<typeof seed>>) {
-  const id = uid();
+export function openDemo(owner: string) {
+  const id = uid(),
+    { b, files } = seed();
   store.addStation(id, b, owner);
   const user = store.addUser(id, demoPerson(id, "demo", demoAdmin), "", "事業所管理者");
   addColleagues(id);
@@ -131,7 +132,7 @@ const periods = [
   [0, 0, -290, -125],
   [7, 0, -105, 8],
 ];
-export async function seed() {
+export function seed() {
   const b = newBook("あおば訪問看護ステーション", demoAdmin, "demo@example.com");
   b.createdAt = daysIn(-320);
   Object.assign(b.settings, {
@@ -193,12 +194,12 @@ export async function seed() {
   });
   const files: Binary[] = [];
   for (const o of b.orders.slice(0, 3)) {
-    const p = b.patients.find((x) => x.id === o.patient)!;
-    const { data } = await orderSheet(p, o, kindOf(b.kinds, o.kind).name);
-    const body = Buffer.from(data, "base64"),
+    const p = b.patients.find((x) => x.id === o.patient)!,
+      kind = kindOf(b.kinds, o.kind).name;
+    const body = Buffer.from(JSON.stringify(orderPaper(p, o, kind))),
       meta = {
         id: uid(),
-        name: p.last + "様_" + kindOf(b.kinds, o.kind).name + ".pdf",
+        name: p.last + "様_" + kind + ".pdf",
         pages: 1,
         type: "application/pdf",
         size: body.length,

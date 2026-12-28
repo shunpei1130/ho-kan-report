@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BlobPreconditionFailedError } from "@vercel/blob";
+import sharp from "sharp";
 import type { State } from "../shared/schema";
 import { serve } from "./browser";
 
@@ -13,44 +14,68 @@ const { makeHandler, openStorage } = await import("../server/cloud");
 
 // Behaves like the storage service: the download address marks the label of a version as weak,
 // an unchanged file is not sent again, and only the current version can be replaced.
+const main = "shiori/preview/v1.bin";
 function service() {
-  let row: { bytes: Buffer; id: string } | null = null;
-  const count = { sent: 0, head: 0, put: 0 };
+  const files = new Map<string, { bytes: Buffer; id: string; at: number }>();
+  const count = { sent: 0, head: 0, put: 0, originals: 0 };
   const fake = {
     count,
     conflicts: 0,
-    // Runs once just before the next write, as another writer would.
+    // Runs once just before the records are written, as another writer would.
     meanwhile: undefined as (() => Promise<unknown>) | undefined,
     // Changes how the download address labels a version.
     label: (id: string) => "W/" + id,
     get row() {
-      return row;
+      return files.get(main);
     },
+    originals: () => Array.from(files.keys()).filter((path) => path !== main),
     api: {
-      async get(_path: string, { ifNoneMatch }: { ifNoneMatch?: string }) {
+      async get(path: string, { ifNoneMatch }: { ifNoneMatch?: string }) {
+        const row = files.get(path);
         if (!row) return null;
         const blob = { etag: fake.label(row.id) };
         if (ifNoneMatch === blob.etag) return { statusCode: 304, stream: null, blob };
-        count.sent++;
+        if (path === main) count.sent++;
         return { statusCode: 200, stream: new Response(new Uint8Array(row.bytes)).body, blob };
       },
       async head() {
         count.head++;
-        return { etag: row!.id };
+        return { etag: files.get(main)!.id };
       },
-      async put(_path: string, bytes: Buffer, { ifMatch }: { ifMatch?: string }) {
-        const other = fake.meanwhile;
-        fake.meanwhile = undefined;
-        await other?.();
-        if (fake.conflicts > 0 || ifMatch !== row?.id) {
-          fake.conflicts--;
-          throw new BlobPreconditionFailedError();
+      async put(path: string, data: Buffer, { ifMatch }: { ifMatch?: string }) {
+        // Neither a document, the database format nor a name may be readable in a stored file.
+        for (const text of ["%PDF", "SQLite format", "佐藤"]) assert.ok(!data.includes(text));
+        if (path === main) {
+          const other = fake.meanwhile;
+          fake.meanwhile = undefined;
+          await other?.();
+          if (fake.conflicts > 0 || ifMatch !== fake.row?.id) {
+            fake.conflicts--;
+            throw new BlobPreconditionFailedError();
+          }
         }
-        // Neither the database format nor a name may be readable in the stored file.
-        assert.ok(!bytes.includes("SQLite format") && !bytes.includes("佐藤"));
-        row = { bytes: Buffer.from(bytes), id: `"${randomBytes(12).toString("hex")}"` };
-        count.put++;
+        const row = { bytes: Buffer.from(data), id: `"${randomBytes(12).toString("hex")}"`, at: Date.now() };
+        files.set(path, row);
+        count[path === main ? "put" : "originals"]++;
         return { etag: row.id };
+      },
+      // Lists two files at a time to make sure that every page is read.
+      async list({ prefix, cursor = "" }: { prefix: string; cursor?: string }) {
+        const paths = Array.from(files.keys())
+          .filter((path) => path.startsWith(prefix) && path > cursor)
+          .sort();
+        return {
+          blobs: paths.slice(0, 2).map((path) => ({
+            pathname: path,
+            url: "https://storage.example/" + path,
+            uploadedAt: new Date(files.get(path)!.at),
+          })),
+          hasMore: paths.length > 2,
+          cursor: paths[1],
+        };
+      },
+      async del(urls: string[]) {
+        for (const url of urls) files.delete(url.slice("https://storage.example/".length));
       },
     },
   };
@@ -149,7 +174,7 @@ test("クラウド版：変わっていないデータを読み直さず、別�
   Object.assign(fake.count, { sent: 0, head: 0, put: 0 });
   for (let i = 0; i < 3; i++) await desk.json("state");
   await act(desk, "patient.status", { id: first.id, status: "入院中" });
-  assert.deepEqual(fake.count, { sent: 0, head: 0, put: 1 });
+  assert.deepEqual([fake.count.sent, fake.count.head, fake.count.put], [0, 0, 1]);
   await act(twin, "patient.status", { id: second.id, status: "終了" });
   assert.deepEqual([fake.count.head, fake.count.put], [0, 2]);
   let now: State = await desk.json("state");
@@ -179,4 +204,80 @@ test("クラウド版：変わっていないデータを読み直さず、別�
   assert.equal(fake.count.head, 1);
   now = await desk.json("state");
   assert.deepEqual([now.patients[0].status, now.patients[1].status], ["介入中", "介入中"]);
+});
+
+test("クラウド版：原本を記録とは別に暗号化して保存し、使われなくなったものだけを消す", async (t) => {
+  const fake = service(),
+    [one, two] = await Promise.all([serve(t, instance(fake)), serve(t, instance(fake))]),
+    desk = one(),
+    twin = two(),
+    other = two();
+  await desk.json("auth/demo", {});
+  await other.json("auth/demo", {});
+  twin.jar.set("shiori_session", desk.jar.get("shiori_session")!);
+  const now = async () => (await desk.json("state")) as State,
+    { id } = (await now()).orders[5],
+    files = async () => (await now()).orders.find((o) => o.id === id)!.files.map((f) => f.id);
+  const attach = async (list: object[], arrange?: string[]) =>
+    desk.json("action", {
+      action: "order.attach",
+      data: { id, files: list, arrange },
+      revision: (await now()).revision,
+    });
+  const download = async (from: typeof desk, file: string) => {
+    const r = await from.send("ticket", { type: "original", id: file });
+    assert.equal(r.status, 200);
+    return Buffer.from(await r.arrayBuffer());
+  };
+
+  // The records stay small, and another server opens the same original.
+  const paper = await desk.json("sample", { mode: "order" }),
+    body = Buffer.from(paper.data, "base64"),
+    size = fake.row!.bytes.length;
+  await attach([paper, paper]);
+  assert.equal(fake.originals().length, 2);
+  assert.ok(fake.row!.bytes.length - size < 2000);
+  const [first, second] = await files();
+  assert.ok((await download(twin, second)).equals(body));
+  assert.match((await twin.json("preview", { id: second, page: 1 })).src, /^data:image\/jpeg/);
+  await other.refused(404, "ticket", { type: "original", id: second });
+
+  // A request that has to start over does not send its original again.
+  fake.count.originals = 0;
+  fake.meanwhile = () => other.json("feedback", { kind: "機能要望", subject: "件名", body: "架空の要望です。" });
+  await attach([paper]);
+  assert.equal(fake.count.originals, 1);
+  assert.equal(fake.originals().length, 3);
+  const third = (await files())[2];
+
+  // One that was taken off the instruction cannot be opened any more, and its file is deleted later.
+  // An unknown file may belong to a request that is still running, so a new one is left alone.
+  await attach([paper], [second, "new:0"]);
+  await desk.refused(404, "ticket", { type: "original", id: first });
+  const cron = { Authorization: "Bearer test-cron", "X-Shiori-App": "" };
+  await desk.send("cron", undefined, cron);
+  assert.equal(fake.originals().length, 4);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 3600000 });
+  await desk.send("cron", undefined, cron);
+  assert.equal(fake.originals().length, 2);
+  assert.ok(!fake.originals().some((path) => path.endsWith(first) || path.endsWith(third)));
+  assert.ok((await download(twin, second)).equals(body));
+
+  // Originals kept apart count towards the limit.
+  const data = await sharp(randomBytes(3e6), { raw: { width: 1000, height: 1000, channels: 3 } })
+    .png()
+    .toBuffer();
+  const photo = { name: "photo.png", data: data.toString("base64") };
+  for (let i = 0; i < 3; i++) await attach([photo]);
+  const message = await desk.refused(507, "action", {
+    action: "order.attach",
+    data: { id, files: [photo] },
+    revision: (await now()).revision,
+  });
+  assert.match(message, /合計10MBまで/);
+
+  // Nothing is left of a demo that was removed.
+  t.mock.timers.setTime(Date.now() + 9 * 86400000);
+  assert.deepEqual(await (await desk.send("cron", undefined, cron)).json(), { ok: true, removed: 2 });
+  assert.deepEqual(fake.originals(), []);
 });

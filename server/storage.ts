@@ -1,11 +1,11 @@
 import Database from "better-sqlite3";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import { and, desc, eq, inArray, like, lt, notInArray } from "drizzle-orm";
+import { and, desc, eq, inArray, like, lt, notInArray, sql as part } from "drizzle-orm";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, createCipheriv, createDecipheriv, createHmac, scryptSync, timingSafeEqual } from "node:crypto";
-import { inflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import {
   audit,
   branches,
@@ -72,6 +72,8 @@ export const configured =
 function connect(source: string | Buffer) {
   const sql = new Database(source);
   if (!cloud) sql.pragma("journal_mode = WAL");
+  // Overwrites deleted records with zeros instead of leaving them in unused pages.
+  sql.pragma("secure_delete = ON");
   sql.pragma("foreign_keys = ON");
   sql.pragma("busy_timeout = 4000");
   sql.exec(
@@ -104,28 +106,36 @@ function connect(source: string | Buffer) {
 function changes(sql: Database.Database) {
   return Number(sql.prepare("SELECT total_changes()").pluck().get());
 }
-const disk = local ? connect(local.dbpath) : null;
-const scope = new AsyncLocalStorage<ReturnType<typeof connect>>();
+type Open = (id: string) => Promise<Buffer | null>;
+// The hosted version keeps originals apart from the records: "added" holds the ones that still
+// have to be stored, and "open" gets a stored one.
+type Connection = ReturnType<typeof connect> & { added?: Map<string, Buffer>; open?: Open };
+const disk: Connection | null = local ? connect(local.dbpath) : null;
+const scope = new AsyncLocalStorage<Connection>();
 function connection() {
   const c = disk ?? scope.getStore();
   if (!c) throw new Error("No active storage context");
   return c;
 }
 const database = () => connection().db;
+// Sorts by the time a row was added. Without it, a list can follow the random identifiers.
+const oldest = part`rowid`;
 export async function withSnapshot<T>(
   bytes: Buffer | null,
+  open: Open,
   run: () => Promise<T>,
-  save: (data: Buffer) => Promise<void>,
+  save: (data: Buffer, added: Map<string, Buffer>) => Promise<void>,
 ) {
   if (!cloud || !configured) throw new Error("Cloud storage is not configured");
-  const aad = "shiori/snapshot/v1";
-  const c = connect(bytes ? unpack(unlock(aad, bytes)) : ":memory:");
+  const aad = "shiori/snapshot/v1",
+    added = new Map<string, Buffer>();
+  const c = { ...connect(bytes ? unpack(unlock(aad, bytes)) : ":memory:"), added, open };
   try {
     const result = await scope.run(c, run);
     if (changes(c.sql) > c.base) {
       const data = c.sql.serialize();
       if (data.length > 64 * 1024 * 1024) throw new Fail("検証用の保存容量を超えました。", 507);
-      await save(lock(aad, data));
+      await save(lock(aad, deflateSync(data)), added);
     }
     return result;
   } finally {
@@ -155,12 +165,13 @@ function unlock(aad: string, coded: Buffer) {
 }
 // Compressed data always starts with "x", and a database never does.
 const unpack = (data: Buffer) => (data[0] === 0x78 ? inflateSync(data) : data);
-// The hosted version encrypts everything as one file. A record that starts with this mark
-// is not encrypted a second time.
+// The hosted version encrypts all records as one file. Inside it they are only marked instead of
+// being encrypted a second time, because encrypted data cannot be compressed.
 const mark = Buffer.from("shiori/plain/v1\n");
+const cover = (id: string, data: Buffer) => (cloud ? Buffer.concat([mark, data]) : lock(id, data));
 const uncover = (id: string, kept: Buffer) =>
   kept.subarray(0, mark.length).equals(mark) ? kept.subarray(mark.length) : unlock(id, kept);
-const seal = (id: string, value: any) => lock(id, Buffer.from(JSON.stringify(value)));
+const seal = (id: string, value: any) => cover(id, Buffer.from(JSON.stringify(value)));
 const read = <T>(id: string, buf: Buffer): T => JSON.parse(uncover(id, buf).toString("utf8"));
 export const securePassword = (pw: string, salt = randomBytes(16).toString("hex")) =>
   salt + "." + scryptSync(pw, salt, 32, { N: 32768, maxmem: 64 * 1024 * 1024 }).toString("hex");
@@ -289,7 +300,7 @@ export const store = {
       .get();
   },
   membershipsOf(user: string) {
-    return database().select().from(memberships).where(eq(memberships.user, user)).all();
+    return database().select().from(memberships).where(eq(memberships.user, user)).orderBy(oldest).all();
   },
   openStations(user: string) {
     return this.membershipsOf(user)
@@ -307,6 +318,7 @@ export const store = {
       .select()
       .from(memberships)
       .where(eq(memberships.station, station))
+      .orderBy(oldest)
       .all()
       .map((m) => {
         const p = profile(this.user(m.user)!);
@@ -411,26 +423,49 @@ export const store = {
   },
   // ---- Originals ----
   putFile(station: string, id: string, body: Buffer) {
-    database()
-      .insert(originals)
-      .values({ id, station, bytes: lock("f/" + station + "/" + id, body) })
-      .run();
+    const { sql, db, added } = connection(),
+      name = "f/" + station + "/" + id,
+      demo = !!this.station(station)?.demoOwner;
+    // The size of an original that is kept apart stands in place of its content.
+    const used = (where: string, ...values: string[]) =>
+      sql
+        .prepare(
+          "SELECT TOTAL(CASE WHEN LENGTH(bytes) < 12 THEN CAST(bytes AS INTEGER) ELSE LENGTH(bytes) END) " +
+            "FROM originals " +
+            where,
+        )
+        .pluck()
+        .get(...values) as number;
+    requireIt(
+      used("WHERE station = ?", station) + body.length <= (demo ? 10e6 : 300e6),
+      demo
+        ? "デモに保存できる原本は合計10MBまでです。"
+        : "保存できる原本は1事業所あたり合計300MBまでです。使わない原本を、指示書の編集画面で外してください。",
+      507,
+    );
+    requireIt(used("") + body.length <= 5e9, "検証版の保存容量を超えたため、原本を追加できません。", 507);
+    let bytes = Buffer.from(String(body.length));
+    // Short texts, like the papers of a demo, are quicker to save together with the records.
+    if (added && body.length > 4096) added.set(id, lock(name, body));
+    else bytes = cover(name, body);
+    db.insert(originals).values({ id, station, bytes }).run();
   },
-  getFile(station: string, id: string) {
+  async getFile(station: string, id: string) {
     const f = database()
       .select()
       .from(originals)
       .where(and(eq(originals.id, id), eq(originals.station, station)))
       .get();
-    requireIt(f, "この原本を開けません。", 404);
-    return unlock("f/" + station + "/" + id, f.bytes);
+    const bytes = f && f.bytes.length < 12 ? await connection().open?.(id) : f?.bytes;
+    requireIt(bytes, "この原本を開けません。", 404);
+    return uncover("f/" + station + "/" + id, bytes);
   },
-  fileIds(station: string) {
+  fileIds(station?: string) {
     return new Set(
       database()
         .select({ id: originals.id })
         .from(originals)
-        .where(eq(originals.station, station))
+        .where(station ? eq(originals.station, station) : undefined)
         .all()
         .map((f) => f.id),
     );
@@ -619,6 +654,7 @@ export const store = {
       .select({ station: branches.station })
       .from(branches)
       .where(eq(branches.org, org.id))
+      .orderBy(oldest)
       .all()
       .map((r) => r.station);
   },

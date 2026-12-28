@@ -104,6 +104,16 @@ test("事業所IDと招待リンクから参加し、役割と複数の事業所
   assert.deepEqual([now.settings.name, now.me.role], ["ひなた訪問看護", "看護師"]);
   await clerk.refused(403, "enter", { station: now.mine.find((x) => x.id !== s.station)!.id });
 
+  // Practices are listed in the order in which they were added.
+  const names = ["北ひなた", "南ひなた", "東ひなた", "西ひなた"];
+  for (const name of names) await act(admin, "org.add", { name });
+  const { mine, org } = await state(admin);
+  for (const list of [mine, org!.stations])
+    assert.deepEqual(
+      list.map((x) => x.name),
+      ["ひなた訪問看護", ...names],
+    );
+
   // The last administrator cannot leave while other staff remain.
   const { revision } = await state(admin);
   const stay = await admin.refused(409, "action", { action: "station.leave", data: {}, revision });
@@ -216,6 +226,7 @@ test("使われなくなったデモと、閉鎖した事業所のデータだ�
   await nurse.json("auth/join", { token: token(link), name: "", password, agree: true });
   await act(other, "org.save", { name: "続ける組織" });
   await act(owner, "org.save", { name: "閉鎖する組織" });
+  const { id: org } = store.org(closed);
   store.putFile(closed, "closed-file", Buffer.from("架空の原本"));
   store.putFile(kept, "kept-file", Buffer.from("架空の原本"));
   for (const m of (await state(owner)).members.filter((m) => m.email !== "closing@example.org"))
@@ -248,7 +259,7 @@ test("使われなくなったデモと、閉鎖した事業所のデータだ�
   assert.deepEqual(rows(closed), [0, 0, 0, 0, 0, 0]);
   assert.deepEqual(rows(kept), [1, 1, 1, 1, 1, 1]);
   assert.equal(store.org(kept).name, "続ける組織");
-  assert.equal(sql.prepare("SELECT count(*) FROM organizations").pluck().get(), 1);
+  assert.equal(sql.prepare("SELECT count(*) FROM organizations WHERE id = ?").pluck().get(org), 0);
   await clerk.json("auth/register", again);
   await nurse.json("auth/login", { email: "both@example.org", password });
   assert.deepEqual(

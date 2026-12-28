@@ -19,8 +19,8 @@ import {
 } from "@shared/schema";
 import { csvText, ordersCsv, patientsCsv, sampleCsv, templatesCsv } from "@shared/csv";
 import { command } from "./actions";
-import { newBook, openDemo, seed } from "./demo";
-import { preview, renderLetter, sample, scanUploads, suffixOf } from "./files";
+import { newBook, openDemo } from "./demo";
+import { openOriginal, preview, renderLetter, sample, scanUploads, suffixOf } from "./files";
 import { summarize } from "./language";
 import { requireOcr } from "./plans";
 import {
@@ -158,9 +158,8 @@ const auth: Record<string, (req: Request, res: Response, input: any) => Promise<
   async demo(req, res) {
     const token = readCookie(req, demoCookie) || uid() + uid(),
       owner = lookup("demo:" + token);
-    const prepared = store.demo(owner) ? null : await seed();
     store.atomic(() => {
-      if (prepared && !store.demo(owner)) openDemo(owner, prepared);
+      if (!store.demo(owner)) openDemo(owner);
       const st = store.demo(owner)!;
       const user = store.members(st.id).find((m) => m.email.startsWith("demo-"));
       requireIt(user, "デモを準備できませんでした。", 422);
@@ -342,7 +341,7 @@ async function buildFile(actor: Actor, input: any): Promise<Bundle> {
     requireIt(suffix, "この形式の原本を出力できません。", 422);
     note("出力", "指示書", "指示書の原本をダウンロード");
     return {
-      bytes: store.getFile(actor.station, target.id),
+      bytes: await openOriginal(actor.station, target.id),
       name: `shiori-original-${target.id.slice(0, 8)}.${suffix}`,
       mime: target.type,
     };
@@ -543,7 +542,7 @@ export function registerRoutes(app: Express) {
     if (req.body?.id) {
       const b = book(store.station(actor.station)!),
         original = findOriginal(b, idSchema.parse(req.body.id));
-      data = store.getFile(actor.station, original.id).toString("base64");
+      data = (await openOriginal(actor.station, original.id)).toString("base64");
       if (!thumb && page === 1) {
         const o = b.orders.find((x) => x.files.includes(original))!;
         const name = b.patients.find((p) => p.id === o.patient)?.name || "";

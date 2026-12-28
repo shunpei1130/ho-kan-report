@@ -1,11 +1,14 @@
-import { get, head, put, BlobPreconditionFailedError } from "@vercel/blob";
+import { del, get, head, list, put, BlobPreconditionFailedError } from "@vercel/blob";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { app, errors } from "./app";
 import { reuse } from "./files";
 import { cloud, configured, Fail, store, withSnapshot } from "./storage";
 import { registerRoutes } from "./routes";
 
-const path = "shiori/" + (process.env.VERCEL_ENV === "production" ? "production" : "preview") + "/v1.bin";
+const folder = "shiori/" + (process.env.VERCEL_ENV === "production" ? "production" : "preview") + "/",
+  path = folder + "v1.bin",
+  originals = folder + "originals/";
+const binary = { access: "private", contentType: "application/octet-stream", addRandomSuffix: false } as const;
 registerRoutes(app);
 app.use(errors);
 
@@ -13,7 +16,7 @@ type Snapshot = { bytes: Buffer; web: string; etag?: string };
 
 // All records are stored as one encrypted file. Uncached reads always return its newest version,
 // so a request needs one read, and one conditional write if it changed something.
-export function openStorage(api = { get, head, put }) {
+export function openStorage(api = { del, get, head, list, put }) {
   // The version this instance saw last. Each one is encrypted with a new random value,
   // so equal bytes always mean the same version.
   let kept: Snapshot | null = null;
@@ -40,9 +43,7 @@ export function openStorage(api = { get, head, put }) {
         if (!etag || !(await storage.read())?.bytes.equals(base.bytes)) throw new BlobPreconditionFailedError();
       }
       const saved = await api.put(path, bytes, {
-        access: "private",
-        contentType: "application/octet-stream",
-        addRandomSuffix: false,
+        ...binary,
         ...(etag ? { allowOverwrite: true, ifMatch: etag } : { allowOverwrite: false }),
       });
       kept = { bytes, web: "", etag: saved.etag };
@@ -50,6 +51,26 @@ export function openStorage(api = { get, head, put }) {
     // After any failure the next read starts from a complete copy.
     forget() {
       kept = null;
+    },
+    // Originals never change, so each one is an encrypted file of its own.
+    async open(id: string) {
+      const r = await api.get(originals + id, { access: "private", useCache: false });
+      return r?.stream ? Buffer.from(await new Response(r.stream).arrayBuffer()) : null;
+    },
+    async keep(id: string, bytes: Buffer) {
+      await api.put(originals + id, bytes, { ...binary, allowOverwrite: true });
+    },
+    // Deletes the originals that the records no longer mention. A new one may have been stored
+    // before its record, so it is left alone for an hour.
+    async sweep(known: Set<string>, now = Date.now()) {
+      for (let cursor: string | undefined, more = true; more;) {
+        const page = await api.list({ prefix: originals, cursor });
+        const unused = page.blobs.filter(
+          (b) => !known.has(b.pathname.slice(originals.length)) && now - b.uploadedAt.getTime() > 3600000,
+        );
+        if (unused.length) await api.del(unused.map((b) => b.url));
+        ({ cursor, hasMore: more } = page);
+      }
     },
   };
   return storage;
@@ -59,7 +80,7 @@ export function openStorage(api = { get, head, put }) {
 function tidy() {
   const removed = store.prune();
   store.compact(removed > 0);
-  return Buffer.from(JSON.stringify({ ok: true, removed }));
+  return { removed, used: store.fileIds() };
 }
 async function readBody(req: IncomingMessage) {
   const chunks: Buffer[] = [];
@@ -118,18 +139,32 @@ export function makeHandler(storage = openStorage()) {
       const body = cron ? "{}" : await readBody(req);
       // Two requests can start from the same snapshot. The later one is not saved, so run it again
       // from the newest data. The record book's own revision still stops conflicting edits.
+      const sent = new Set<string>();
       await reuse.run(new Map(), async () => {
         for (let attempt = 1; ; attempt++) {
           clear();
           try {
             const before = await storage.read();
+            let used: Set<string> | undefined;
             const response = await withSnapshot(
               before?.bytes ?? null,
-              async () => (cron ? tidy() : await perform(req, res, url.pathname, body)),
-              async (data) => {
-                if (res.statusCode < 400) await storage.write(data, before, attempt > 1);
+              storage.open,
+              async () => {
+                if (!cron) return perform(req, res, url.pathname, body);
+                const done = tidy();
+                used = done.used;
+                return Buffer.from(JSON.stringify({ ok: true, removed: done.removed }));
+              },
+              async (data, added) => {
+                if (res.statusCode >= 400) return;
+                // Originals come first, so that no record ever points to a missing one.
+                const waiting = Array.from(added).filter(([id]) => !sent.has(id));
+                await Promise.all(waiting.map(([id, bytes]) => storage.keep(id, bytes)));
+                for (const [id] of waiting) sent.add(id);
+                await storage.write(data, before, attempt > 1);
               },
             );
+            if (before && used) await storage.sweep(used);
             res.end = end;
             if (cron) res.setHeader("Content-Type", "application/json");
             end(response);
